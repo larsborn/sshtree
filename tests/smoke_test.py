@@ -360,6 +360,20 @@ def test_builders(tmp: Path):
     else:
         raise SystemExit("FAIL: missing winscp accepted")
 
+    # after_launch normalisation
+    al = sshtree.after_launch_of
+    check(
+        al({}) == "stay" and al({"after_launch": ""}) == "stay",
+        "after_launch default is stay",
+    )
+    check(al({"after_launch": "Hide"}) == "hide", "after_launch is case-insensitive")
+    check(al({"after_launch": True}) == "minimize", "after_launch true means minimize")
+    check(al({"after_launch": "exit"}) == "quit", "after_launch exit means quit")
+    check(
+        al({"after_launch": "nonsense"}) == "stay",
+        "unknown after_launch falls back to stay",
+    )
+
     # SSH application choice: PuTTY command from the same session settings
     fake_putty = tmp / "putty.exe"
     fake_putty.write_bytes(b"")
@@ -802,6 +816,40 @@ def test_gui(tmp: Path):
             results["shown_state"] = app.state()
             app.close_action = saved_action
 
+            # after_launch: the window gets out of the way once a session runs
+            real_launch, real_error = sshtree.launch_session, messagebox.showerror
+            launched = []
+            sshtree.launch_session = lambda s: launched.append(s.get("name")) or [
+                "ssh",
+                "demo",
+            ]
+            try:
+                app.select_path(("Home lab", "nas"))
+                for mode in ("stay", "minimize", "hide"):
+                    app.deiconify()
+                    app.update()
+                    app.after_launch = mode
+                    app.launch_selected()
+                    app.update()
+                    results[f"al_{mode}"] = app.state()
+                # a launch that fails must leave the window where it is
+                app.deiconify()
+                app.update()
+                sshtree.launch_session = lambda s: (_ for _ in ()).throw(
+                    RuntimeError("boom")
+                )
+                messagebox.showerror = lambda *a, **k: None
+                app.after_launch = "hide"
+                app.launch_selected()
+                app.update()
+                results["al_failed"] = app.state()
+            finally:
+                sshtree.launch_session, messagebox.showerror = real_launch, real_error
+                app.after_launch = "stay"
+                app.deiconify()
+                app.update()
+            results["al_launched"] = launched
+
             # context menus: built per target, no disabled entries anywhere
             def labels(menu):
                 out = []
@@ -929,6 +977,15 @@ def test_gui(tmp: Path):
         f"hide/show window: {results['hidden_state']} -> {results['shown_state']}",
     )
     check(not (tmp / "instance.json").exists(), "instance.json removed on exit")
+    check(
+        results["al_stay"] == "normal"
+        and results["al_hide"] == "withdrawn"
+        and results["al_minimize"] != "withdrawn"  # iconify needs a window manager
+        and results["al_failed"] == "normal"
+        and results["al_launched"] == ["nas"] * 3,
+        "after_launch: stay / minimize / hide, and a failed launch stays: "
+        f"{ {k: v for k, v in results.items() if k.startswith('al_')} }",
+    )
     check(
         results["new_selected"] == ("smoke",)
         and results["new_focus"]

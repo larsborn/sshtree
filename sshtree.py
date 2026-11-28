@@ -29,7 +29,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "SSH Tree"
-__version__ = "0.2.6"
+__version__ = "0.3.0"
 FROZEN = bool(getattr(sys, "frozen", False))  # running from a PyInstaller build
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -52,6 +52,7 @@ EXAMPLE_CONFIG = {
         "winscp_protocol": "sftp",
         "ssh_app": "openssh",
         "scp_app": "winscp",
+        "after_launch": "stay",
         "close_action": "exit",
     },
     "tree": [
@@ -543,6 +544,21 @@ def build_winscp_command(s: dict) -> list[str]:
 # Which application opens a session (OpenSSH in a terminal, or PuTTY) and
 # which one does file transfer (WinSCP, FileZilla, a custom command)
 # --------------------------------------------------------------------------
+
+# What the window does once a session has been launched
+AFTER_LAUNCH = ("stay", "minimize", "hide", "quit")
+
+
+def after_launch_of(defaults: dict) -> str:
+    value = str(defaults.get("after_launch") or "stay").strip().lower()
+    if value in ("", "no", "false", "0"):
+        return "stay"
+    if value in ("yes", "true", "1"):  # a plain checkbox means "get out of the way"
+        return "minimize"
+    if value == "exit":
+        return "quit"
+    return value if value in AFTER_LAUNCH else "stay"
+
 
 SSH_APPS = ("openssh", "putty")
 TRANSFER_APPS = ("winscp", "filezilla", "custom", "none")
@@ -1544,6 +1560,12 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 "command below with {host} {user} {port} {key} {url} {userhost} "
                 "filled in, e.g.  C:/Tools/MyScp.exe {url}"
             ),
+            "General": (
+                "After launching a session the window can get out of the way: "
+                "'stay' leaves it where it is, 'minimize' puts it in the taskbar, "
+                "'hide' makes it vanish but keeps it running (your hotkey or "
+                "another launch brings it back instantly), 'quit' closes it."
+            ),
         }
         FIELDS = [
             ("ssh_app", "SSH application", "combo", "SSH", ["", *SSH_APPS]),
@@ -1584,6 +1606,13 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 ["", "sftp", "scp"],
             ),
             (
+                "after_launch",
+                "After launching a session",
+                "combo",
+                "General",
+                ["", *AFTER_LAUNCH],
+            ),
+            (
                 "close_action",
                 "Close button",
                 "combo",
@@ -1601,7 +1630,7 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.vars: dict = {}
             outer = ttk.Frame(self, padding=10)
             outer.pack(fill="both", expand=True)
-            nb = ttk.Notebook(outer)
+            self.notebook = nb = ttk.Notebook(outer)
             nb.pack(fill="both", expand=True)
             pages: dict = {}
             rows: dict = {}
@@ -1871,6 +1900,7 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.events: queue.Queue = queue.Queue()
             self.instance: InstanceServer | None = None
             self.close_action = str(cfg.defaults.get("close_action") or "exit").lower()
+            self.after_launch = after_launch_of(cfg.defaults)
             notes = self._start_background_services()
             self.after(100, self._poll_events)
             self._foreground_retries = 0
@@ -2001,6 +2031,21 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             if self.instance:
                 self.instance.close()
             self.destroy()
+
+        def apply_after_launch(self):
+            """Get out of the way once a session is open, per `after_launch`.
+            Call this last: with "quit" the window is gone afterwards."""
+            action = self.after_launch
+            if action == "stay":
+                return
+            if action == "quit":
+                self.quit_app()
+                return
+            self._save_state()
+            if action == "hide":
+                self.withdraw()
+            else:
+                self.iconify()
 
         # -- persistence of UI state ---------------------------------------
 
@@ -2565,7 +2610,8 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
         def on_double_click(self, event):
             iid = self.tree.identify_row(event.y)
             if iid and iid not in self.folder_iids:
-                self.launch_iid(iid)
+                self.tree.selection_set(iid)
+                self.launch_selected()
                 return "break"
             return None
 
@@ -2656,19 +2702,23 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.rebuild()
             self.set_status(f"Reloaded {self.cfg.path}")
 
-        def launch_iid(self, iid):
+        def launch_iid(self, iid) -> bool:
+            """Launch one session; False when it could not be started (the
+            window then stays open so the error is readable)."""
             try:
                 argv = launch_session(self.settings_for(iid))
                 self.set_status("Launched: " + cmdline_string(argv))
+                return True
             except Exception as exc:  # noqa: BLE001
                 messagebox.showerror(
                     APP_NAME, f"Could not launch session:\n{exc}", parent=self
                 )
+                return False
 
         def launch_selected(self):
             iid = self.selected_iid()
-            if iid and iid not in self.folder_iids:
-                self.launch_iid(iid)
+            if iid and iid not in self.folder_iids and self.launch_iid(iid):
+                self.apply_after_launch()
 
         def launch_folder(self, recursive: bool):
             iid = self.selected_iid()
@@ -2676,10 +2726,11 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 return
             count = 0
             for child in self._descendants(iid, recursive):
-                if child not in self.folder_iids:
-                    self.launch_iid(child)
+                if child not in self.folder_iids and self.launch_iid(child):
                     count += 1
             self.set_status(f"Launched {count} session(s)")
+            if count:
+                self.apply_after_launch()
 
         def _descendants(self, iid, recursive):
             for child in self.tree.get_children(iid):
@@ -2700,6 +2751,8 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                     f"Could not open the file transfer app:\n{exc}",
                     parent=self,
                 )
+                return
+            self.apply_after_launch()
 
         def transfer_label(self) -> str | None:
             """Menu label for the file transfer item, None when disabled."""
@@ -2927,6 +2980,7 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.close_action = str(
                 self.cfg.defaults.get("close_action") or "exit"
             ).lower()
+            self.after_launch = after_launch_of(self.cfg.defaults)
             self.rebuild()
             note = " (font changes apply after a restart)" if "font" in changed else ""
             self.set_status("Settings saved: " + ", ".join(changed) + note)

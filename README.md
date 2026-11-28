@@ -73,8 +73,13 @@ locked, editing entries disappear instead of being greyed out.
 **Settings** (from the menu) holds the machine-specific defaults: which SSH
 application opens sessions (OpenSSH in a terminal, or PuTTY), the ssh, putty,
 terminal, WinSCP and FileZilla executables (all auto-detected when empty), the
-file transfer application, the hold-on-exit mode, the close button behaviour
-and the tree font. Everything there is also plain keys in `defaults`.
+file transfer application, the hold-on-exit mode, what the window does after a
+launch and what the close button does, and the tree font. Everything there is
+also plain keys in `defaults`.
+
+Set **After launching a session** to `hide` to use SshTree purely as a
+launcher: pick a session, the window vanishes, and the next hotkey press
+brings it straight back. `minimize` and `quit` are the other choices.
 
 Sessions can be dragged between folders. The status bar shows the exact ssh
 command of the selected session. Just start typing (or press Ctrl+F) to open
@@ -180,6 +185,7 @@ example.
 | `winscp_protocol` | `sftp` (default) or `scp`. |
 | `winscp_key` | Key file for WinSCP (`.ppk`). See WinSCP below. |
 | `winscp_args` | Extra WinSCP command-line arguments. |
+| `after_launch` | What the window does after a session is launched: `stay` (default), `minimize`, `hide` (vanish but keep running) or `quit` (`defaults` only). |
 | `close_action` | `exit` (default) or `hide`: what the window close button does (`defaults` only). |
 | `font` | Tree font, e.g. `"Segoe UI 9"`; default is the system font at 8pt (`defaults` only). |
 

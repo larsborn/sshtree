@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-11-28
+
+### Added
+
+- `after_launch` (Settings, General): what the window does once a session is
+  open. `stay` (default), `minimize`, `hide` (vanish but keep running, so the
+  hotkey brings it back instantly) or `quit`. Applies to file transfers too;
+  a launch that fails leaves the window open so the error stays readable.
+
 ## [0.2.6] - 2026-11-07
 
 ### Changed
@@ -101,6 +110,7 @@ First release.
   Windows registry.
 - Standalone Windows build (`SshTree.exe` plus `sshtree-cli.exe`).
 
+[0.3.0]: https://github.com/larsborn/sshtree/releases/tag/v0.3.0
 [0.2.6]: https://github.com/larsborn/sshtree/releases/tag/v0.2.6
 [0.2.5]: https://github.com/larsborn/sshtree/releases/tag/v0.2.5
 [0.2.4]: https://github.com/larsborn/sshtree/releases/tag/v0.2.4
