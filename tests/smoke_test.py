@@ -249,6 +249,16 @@ def test_builders(tmp: Path):
         ["ssh", "h"],
     )
     check(argv == ["myterm", "-t", "x", "-e", "ssh h"], f"custom template: {argv}")
+    argv, preset = sshtree.terminal_command(
+        {"name": "my box", "terminal": "qterminal", "hold_on_exit": "never"},
+        ["ssh", "h"],
+    )
+    check(
+        argv[:4] == ["qterminal", "-e", "sh", "-c"]
+        and argv[5:] == ["my box", "ssh", "h"]
+        and "\\033]0;%s\\007" in argv[4],
+        f"qterminal preset sets the title: {argv}",
+    )
     try:
         sshtree.resolve_terminal("nonsense")
     except ValueError:
@@ -699,6 +709,19 @@ def test_gui(tmp: Path):
                 app.filter_entry.selection_present()
                 and app.filter_entry.selection_get() == "abc"
             )
+            # Ctrl+A selects the whole text as well; it is a class binding,
+            # so the entry needs its class tag back for this one keystroke
+            app.filter_entry.selection_clear()
+            app.filter_entry.focus_force()
+            app.update()
+            app.filter_entry.bindtags((str(app.filter_entry), "TEntry"))
+            app.filter_entry.event_generate("<Control-a>")
+            app.update()
+            app.filter_entry.bindtags((str(app.filter_entry),))
+            results["ctrla_selected"] = (
+                app.filter_entry.selection_present()
+                and app.filter_entry.selection_get() == "abc"
+            )
             app.on_escape()
             results["esc_cleared"] = app.filter_var.get()
             results["bar_after_clear"] = bool(app.filter_bar.winfo_manager())
@@ -967,6 +990,7 @@ def test_gui(tmp: Path):
         f"ctrlf_selects={results['ctrlf_selected']} typed_unselected={results['typed_not_selected']} "
         f"{ {k: v for k, v in results.items() if k.startswith(('bar', 'esc'))} }",
     )
+    check(results["ctrla_selected"], "Ctrl+A selects the whole filter text")
     check(
         results["activated"] is True and results["activation_event"] == "show",
         f"activation via socket: {results['activated']} / {results['activation_event']}",

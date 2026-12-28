@@ -215,11 +215,11 @@ with `no_shell` keeps the tunnels open without a login shell.
 alias, or a portable install under `%USERPROFILE%\Programs\WindowsTerminal`,
 `%LOCALAPPDATA%\Programs\WindowsTerminal` or `%ProgramFiles%\WindowsTerminal`),
 otherwise a classic console; Terminal.app on macOS; the first of
-gnome-terminal, konsole, xfce4-terminal, kitty, alacritty, wezterm, foot,
-x-terminal-emulator, xterm on Linux. Presets: `wt` (new tab in the last used
-window), `wt-window`, `console`, `macos-terminal`, `iterm`, `gnome-terminal`,
-`konsole`, `xfce4-terminal`, `kitty`, `alacritty`, `wezterm`, `foot`,
-`x-terminal-emulator`, `xterm`.
+gnome-terminal, konsole, xfce4-terminal, qterminal, kitty, alacritty, wezterm,
+foot, x-terminal-emulator, xterm on Linux. Presets: `wt` (new tab in the last
+used window), `wt-window`, `console`, `macos-terminal`, `iterm`,
+`gnome-terminal`, `konsole`, `xfce4-terminal`, `qterminal`, `kitty`,
+`alacritty`, `wezterm`, `foot`, `x-terminal-emulator`, `xterm`.
 
 `terminal_path` swaps the executable of whichever preset is in use. A custom
 template is a list of arguments: `{title}` is replaced inside any element, an

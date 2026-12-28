@@ -29,7 +29,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "SSH Tree"
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 FROZEN = bool(getattr(sys, "frozen", False))  # running from a PyInstaller build
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -746,6 +746,16 @@ TERMINAL_PRESETS: dict[str, list[str]] = {
     "gnome-terminal": ["gnome-terminal", "--title", "{title}", "--", "{cmd}"],
     "konsole": ["konsole", "-p", "tabtitle={title}", "-e", "{cmd}"],
     "xfce4-terminal": ["xfce4-terminal", "--title", "{title}", "-x", "{cmd}"],
+    # QTerminal has no title option; an OSC 0 escape sequence sets it instead.
+    "qterminal": [
+        "qterminal",
+        "-e",
+        "sh",
+        "-c",
+        'printf "\\033]0;%s\\007" "$0"; exec "$@"',
+        "{title}",
+        "{cmd}",
+    ],
     "kitty": ["kitty", "--title", "{title}", "{cmd}"],
     "alacritty": ["alacritty", "--title", "{title}", "-e", "{cmd}"],
     "wezterm": ["wezterm", "start", "--", "{cmd}"],
@@ -758,6 +768,7 @@ LINUX_AUTO_ORDER = [
     "gnome-terminal",
     "konsole",
     "xfce4-terminal",
+    "qterminal",
     "kitty",
     "alacritty",
     "wezterm",
@@ -2255,6 +2266,9 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.bind("<Control-e>", lambda e: self.edit_session())
             self.bind("<Control-w>", lambda e: self.launch_transfer_selected())
             self.bind("<Control-f>", lambda e: self.show_filter())
+            # Tk's own Ctrl+A in an entry is "go to line start" (select all
+            # is Ctrl+/); make it select all in every entry field.
+            self.bind_class("TEntry", "<Control-a>", self.select_all_in_entry)
             self.filter_entry.bind("<Return>", lambda e: self.focus_first_session())
             self.filter_entry.bind("<Down>", lambda e: self.focus_first_session())
             self.bind("<Escape>", lambda e: self.on_escape())
@@ -2580,6 +2594,12 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.rebuild()
 
         # -- events --------------------------------------------------------
+
+        @staticmethod
+        def select_all_in_entry(event):
+            event.widget.selection_range(0, "end")
+            event.widget.icursor("end")
+            return "break"
 
         def popup_menu(self, event):
             iid = self.tree.identify_row(event.y)

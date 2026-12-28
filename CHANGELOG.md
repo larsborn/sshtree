@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-28
+
+### Added
+
+- `qterminal` terminal preset (LXQt), also picked up by `terminal: auto`.
+  QTerminal has no title option, so the session name is set as the window
+  title with an escape sequence before ssh starts.
+
+### Fixed
+
+- Ctrl+A selects the whole text in the filter bar and the other entry
+  fields (Tk's default there is "go to the start of the line").
+
 ## [0.3.0] - 2026-11-28
 
 ### Added
@@ -110,6 +123,7 @@ First release.
   Windows registry.
 - Standalone Windows build (`SshTree.exe` plus `sshtree-cli.exe`).
 
+[0.3.1]: https://github.com/larsborn/sshtree/releases/tag/v0.3.1
 [0.3.0]: https://github.com/larsborn/sshtree/releases/tag/v0.3.0
 [0.2.6]: https://github.com/larsborn/sshtree/releases/tag/v0.2.6
 [0.2.5]: https://github.com/larsborn/sshtree/releases/tag/v0.2.5
