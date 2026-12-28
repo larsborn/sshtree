@@ -5,7 +5,8 @@
 * Launching a session opens the system terminal (Windows Terminal,
   Terminal.app, gnome-terminal, ...) with the right `ssh` command line.
 * No passwords are ever stored - only key paths and ssh options.
-* On Windows a session can also be opened in WinSCP.
+* A session can also be opened for file transfer: WinSCP on Windows,
+  FileZilla or a file manager (Dolphin, Krusader, PCManFM-Qt) elsewhere.
 
 Standard library only (tkinter), so it runs unchanged on Windows, macOS and
 Linux.  Run with `pythonw sshtree.py` on Windows to avoid a console window.
@@ -29,10 +30,11 @@ import threading
 from pathlib import Path
 
 APP_NAME = "SSH Tree"
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 FROZEN = bool(getattr(sys, "frozen", False))  # running from a PyInstaller build
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
+IS_LINUX = not IS_WINDOWS and not IS_MAC  # and the BSDs
 
 # --------------------------------------------------------------------------
 # Configuration file handling
@@ -51,7 +53,7 @@ EXAMPLE_CONFIG = {
         "winscp_path": "auto",
         "winscp_protocol": "sftp",
         "ssh_app": "openssh",
-        "scp_app": "winscp",
+        "scp_app": "auto",
         "after_launch": "stay",
         "close_action": "exit",
     },
@@ -542,7 +544,8 @@ def build_winscp_command(s: dict) -> list[str]:
 
 # --------------------------------------------------------------------------
 # Which application opens a session (OpenSSH in a terminal, or PuTTY) and
-# which one does file transfer (WinSCP, FileZilla, a custom command)
+# which one does file transfer (WinSCP, FileZilla, a file manager, a custom
+# command)
 # --------------------------------------------------------------------------
 
 # What the window does once a session has been launched
@@ -561,10 +564,30 @@ def after_launch_of(defaults: dict) -> str:
 
 
 SSH_APPS = ("openssh", "putty")
-TRANSFER_APPS = ("winscp", "filezilla", "custom", "none")
+# Linux file managers that open an sftp:// address themselves:
+# name -> (label, command in front of the address). Dolphin and Krusader go
+# through KIO (kio-extras), PCManFM-Qt through GVfs.
+FILE_MANAGERS = {
+    "dolphin": ("Dolphin", ["dolphin", "--new-window"]),
+    "krusader": ("Krusader", ["krusader", "--right"]),
+    "pcmanfm-qt": ("PCManFM-Qt", ["pcmanfm-qt", "--new-window"]),
+}
+
+
+def transfer_apps() -> tuple[str, ...]:
+    """The file transfer applications that exist for this operating system."""
+    if IS_WINDOWS:
+        return ("winscp", "filezilla", "custom", "none")
+    if IS_MAC:
+        return ("filezilla", "custom", "none")
+    return ("filezilla", *FILE_MANAGERS, "custom", "none")
+
+
+TRANSFER_APPS = transfer_apps()
 TRANSFER_LABELS = {
     "winscp": "Open in WinSCP",
     "filezilla": "Open in FileZilla",
+    **{name: f"Open in {label}" for name, (label, _cmd) in FILE_MANAGERS.items()},
     "custom": "Open File Transfer",
 }
 
@@ -616,13 +639,25 @@ def ssh_app_of(s: dict) -> str:
     return app if app in SSH_APPS else "openssh"
 
 
+def default_transfer_app() -> str:
+    """WinSCP on Windows; elsewhere the first installed application, FileZilla
+    when there is none (its "not found" message says what to do)."""
+    if IS_WINDOWS:
+        return "winscp"
+    for app in transfer_apps():
+        if app in FILE_MANAGERS and shutil.which(FILE_MANAGERS[app][1][0]):
+            return app
+        if app == "filezilla" and find_filezilla(None):
+            return app
+    return "filezilla"
+
+
 def transfer_app_of(s: dict) -> str:
-    app = (
-        str(s.get("scp_app") or ("winscp" if IS_WINDOWS else "filezilla"))
-        .strip()
-        .lower()
-    )
-    return app if app in TRANSFER_APPS else "winscp"
+    """`scp_app`, or the default for this system when it is empty, `auto` or
+    an application of another operating system (a shared config may say
+    `winscp` on Linux)."""
+    app = str(s.get("scp_app") or "auto").strip().lower()
+    return app if app in transfer_apps() else default_transfer_app()
 
 
 def build_putty_command(s: dict) -> list[str]:
@@ -681,6 +716,21 @@ def build_filezilla_command(s: dict) -> list[str]:
     return [exe, f"sftp://{user + '@' if user else ''}{host}:{port}"]
 
 
+def build_file_manager_command(s: dict, app: str) -> list[str]:
+    """A file manager opened at sftp://user@host:port/. It makes the connection
+    itself, with the keys, agent and ~/.ssh/config of the user."""
+    label, command = FILE_MANAGERS[app]
+    exe = shutil.which(command[0])
+    if not exe:
+        raise FileNotFoundError(f"{label} ({command[0]}) not found on the PATH")
+    host = str(s.get("host") or "").strip()
+    if not host:
+        raise ValueError(f"session {s.get('name', '?')!r} has no host")
+    user = s.get("user")
+    port = s.get("port") or 22
+    return [exe, *command[1:], f"sftp://{user + '@' if user else ''}{host}:{port}/"]
+
+
 def build_custom_transfer_command(s: dict) -> list[str]:
     """`scp_command`: a list (or string) with {host} {user} {port} {key} {url}
     {userhost} placeholders, e.g. ["C:/Tools/MyScp.exe", "{url}"]."""
@@ -716,6 +766,8 @@ def build_file_transfer_command(s: dict) -> list[str]:
         return build_winscp_command(s)
     if app == "filezilla":
         return build_filezilla_command(s)
+    if app in FILE_MANAGERS:
+        return build_file_manager_command(s, app)
     if app == "custom":
         return build_custom_transfer_command(s)
     raise ValueError("no file transfer application configured (scp_app)")
@@ -1275,6 +1327,11 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 "chosen in Settings (or per session here). WinSCP wants a PuTTY .ppk "
                 "key; when empty, a .ppk next to the identity file is used, otherwise "
                 "WinSCP falls back to Pageant."
+                if IS_WINDOWS
+                else "The application behind 'Open in ...' for this session; empty "
+                "uses the one chosen in Settings. It opens sftp://user@host:port/ "
+                "and connects on its own, so keys and jump hosts come from the "
+                "SSH agent and ~/.ssh/config, not from this session."
             ),
         }
         FIELDS = [
@@ -1323,6 +1380,7 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 ["", *TRANSFER_APPS],
             ),
         ]
+        FIELDS = [f for f in FIELDS if IS_WINDOWS or not f[0].startswith("winscp")]
 
         def __init__(self, parent, title, node, folder_paths, current_folder):
             super().__init__(parent)
@@ -1570,6 +1628,13 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 "The program behind 'Open in ...' on a session. 'custom' runs the "
                 "command below with {host} {user} {port} {key} {url} {userhost} "
                 "filled in, e.g.  C:/Tools/MyScp.exe {url}"
+                if IS_WINDOWS
+                else "The program behind 'Open in ...' on a session; empty picks the "
+                "first one that is installed. FileZilla and the file managers open "
+                "sftp://user@host:port/ and connect on their own (keys and jump "
+                "hosts come from the SSH agent and ~/.ssh/config). 'custom' runs "
+                "the command below with {host} {user} {port} {key} {url} "
+                "{userhost} filled in, e.g.  mytool {url}"
             ),
             "General": (
                 "After launching a session the window can get out of the way: "
@@ -1632,6 +1697,7 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             ),
             ("font", "Tree font (e.g. Segoe UI 9)", "entry", "General"),
         ]
+        FIELDS = [f for f in FIELDS if IS_WINDOWS or not f[0].startswith("winscp")]
 
         def __init__(self, parent, defaults: dict):
             super().__init__(parent)
@@ -3064,6 +3130,10 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             finders = {
                 "winscp": lambda: find_winscp(d.get("winscp_path")),
                 "filezilla": lambda: find_filezilla(d.get("filezilla_path")),
+                **{
+                    name: lambda cmd=cmd: shutil.which(cmd[0])
+                    for name, (_label, cmd) in FILE_MANAGERS.items()
+                },
             }
             found = finders[transfer]() if transfer in finders else transfer
             if transfer == "none":
@@ -3159,7 +3229,7 @@ def main(argv=None) -> int:
         "--winscp",
         "--transfer",
         metavar="SESSION",
-        help="open SESSION in the file transfer app (WinSCP, FileZilla, ...) and exit",
+        help="open SESSION in the file transfer app (scp_app) and exit",
     )
     group.add_argument(
         "--write-example", metavar="FILE", help="write the example config to FILE"

@@ -24,7 +24,8 @@ configured in one JSON file, with no PuTTY and no stored passwords.
   iTerm, gnome-terminal, konsole and others, or any custom command template.
 * Port forwardings (`-L`, `-R`, `-D`), jump hosts (`-J`), remote commands,
   arbitrary `-o` options, agent and X11 forwarding, "tunnels only" sessions.
-* Launch a session in WinSCP on Windows.
+* Open a session for file transfer: WinSCP on Windows, FileZilla or a file
+  manager (Dolphin, Krusader, PCManFM-Qt) on Linux, FileZilla on macOS.
 * Works with any hotkey tool: a second launch brings the running window to the
   front, so bind your favourite key to it.
 * Imports PuTTY sessions and PuTTY Session Manager folders from the registry.
@@ -61,7 +62,7 @@ On first start an example config is written to
 </p>
 
 The right-click menu depends on what you click. On a **session**: launch,
-open in WinSCP or FileZilla, copy the ssh command, edit, duplicate, move,
+open in the file transfer application, copy the ssh command, edit, duplicate, move,
 delete, new session here. On a **folder**: launch all sessions (optionally
 including subfolders), new session or subfolder here, rename, move, delete.
 On **empty space**: new session or folder, plus the application items:
@@ -89,7 +90,7 @@ re-read automatically when it changes on disk.
 | Key | Action |
 | --- | --- |
 | Enter / double-click | Launch session |
-| Ctrl+W | Launch WinSCP |
+| Ctrl+W | Open in the file transfer application |
 | Ctrl+N / Ctrl+E | New / edit session |
 | Ctrl+C | Copy ssh command |
 | Del, F2 | Delete, rename folder |
@@ -178,10 +179,10 @@ example.
 | `ssh_path` | The ssh executable. `auto` (default, `ssh` means the same) uses the built-in Windows OpenSSH when present, which can use a Windows agent such as Pageant; `path` takes whatever ssh is first on the PATH (often Git's, which cannot); or a full path. |
 | `ssh_app` | `openssh` (default): ssh inside the terminal. `putty`: PuTTY in its own window with the same user, port, key (`.ppk` preferred), tunnels, `-A`, `-X`, `-N`; a `jump_host` becomes a plink proxy command; `options` and `command` do not apply. |
 | `putty_path` | `auto` or the path to `putty.exe`. |
-| `scp_app` | File transfer application for "Open in ...": `winscp` (default on Windows), `filezilla`, `custom` or `none`. |
+| `scp_app` | File transfer application for "Open in ...". Windows: `winscp` (default) or `filezilla`. Linux: `filezilla`, `dolphin`, `krusader` or `pcmanfm-qt`. macOS: `filezilla`. Everywhere: `custom`, `none`, and `auto` (default): WinSCP on Windows, otherwise the first of the list that is installed. A name that does not exist on the current system (a shared config saying `winscp` on Linux) counts as `auto`. |
 | `scp_command` | For `scp_app: custom`: command template with `{host}` `{user}` `{port}` `{key}` `{url}` `{userhost}`, e.g. `"C:/Tools/MyScp.exe {url}"`. |
 | `filezilla_path` | `auto` or the path to the FileZilla executable. |
-| `winscp_path` | `auto` or the full path to `WinSCP.exe`. |
+| `winscp_path` | `auto` or the full path to `WinSCP.exe`. The `winscp_*` settings are used on Windows only and not shown elsewhere. |
 | `winscp_protocol` | `sftp` (default) or `scp`. |
 | `winscp_key` | Key file for WinSCP (`.ppk`). See WinSCP below. |
 | `winscp_args` | Extra WinSCP command-line arguments. |
@@ -244,7 +245,7 @@ Windows that is the OpenSSH agent service or Pageant 0.78+ started with
 OpenSSH (which `ssh_path: auto` prefers) can use such an agent; Git's MSYS
 ssh cannot.
 
-### File transfer: WinSCP, FileZilla or your own tool
+### File transfer: WinSCP, FileZilla, a file manager or your own tool
 
 *Open in WinSCP* (Ctrl+W) opens `sftp://user@host:port/` in WinSCP. The key is
 chosen in this order: `winscp_key`, a `.ppk` next to `identity_file`, then
@@ -252,8 +253,25 @@ chosen in this order: `winscp_key`, a `.ppk` next to `identity_file`, then
 WinSCP falls back to Pageant or asks for a password, which is never stored. A
 `jump_host` becomes a WinSCP tunnel.
 
-With `scp_app: filezilla` the same entry reads *Open in FileZilla* and passes
-`sftp://user@host:port`; FileZilla then uses its own key settings or the agent.
+WinSCP is a Windows program and is only offered there. On Linux the choices
+are FileZilla and three file managers that speak SFTP themselves:
+
+| `scp_app` | Program | Needs |
+| --- | --- | --- |
+| `filezilla` | FileZilla, two panes like WinSCP | - |
+| `krusader` | Krusader, two panes; the session opens in the right one | KIO's sftp worker (`kio-extras`) |
+| `dolphin` | Dolphin, in a new window | KIO's sftp worker (`kio-extras`) |
+| `pcmanfm-qt` | PCManFM-Qt (LXQt), in a new window | GVfs with the sftp backend |
+
+All of them are handed `sftp://user@host:port/` and connect on their own, so
+the key, jump host and options of the session are not passed along: they use
+the SSH agent, the default keys in `~/.ssh` and (file managers only)
+`~/.ssh/config`. For a session behind a jump host, put a matching `Host`
+entry with `ProxyJump` into `~/.ssh/config`. Passwords are asked for by the
+program and never stored by SshTree.
+
+With `scp_app: filezilla` the entry reads *Open in FileZilla*, with a file
+manager *Open in Dolphin* and so on.
 `scp_app: custom` runs `scp_command` with the placeholders filled in, and
 `none` removes the entry from the menu.
 
@@ -289,7 +307,7 @@ to the front and exits (a localhost socket; port and token in
 sshtree-cli --list                  # list sessions and exit
 sshtree-cli --print NAME            # show the ssh command for a session
 sshtree-cli --launch NAME           # open the session in a terminal
-sshtree-cli --transfer NAME         # open the session in WinSCP / FileZilla
+sshtree-cli --transfer NAME         # open the session in the file transfer app
 sshtree-cli --config FILE ...       # use another config file
 sshtree-cli --write-example FILE    # write the example config
 sshtree-cli --import-putty [...]    # import PuTTY sessions (see below)

@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-28
+
+### Added
+
+- Linux file managers as file transfer applications: `scp_app` can be
+  `dolphin`, `krusader` or `pcmanfm-qt`, which open the session as
+  `sftp://user@host:port/`.
+- `scp_app: auto` (the default): WinSCP on Windows, otherwise the first
+  installed one of FileZilla, Dolphin, Krusader, PCManFM-Qt.
+
+### Changed
+
+- WinSCP is only offered on Windows. Elsewhere it is gone from the
+  application list, the WinSCP fields are hidden in the dialogs, and a
+  config that says `scp_app: winscp` uses the default for the system
+  instead of failing with "WinSCP.exe not found".
+
 ## [0.3.1] - 2026-12-28
 
 ### Added
@@ -123,6 +140,7 @@ First release.
   Windows registry.
 - Standalone Windows build (`SshTree.exe` plus `sshtree-cli.exe`).
 
+[0.3.2]: https://github.com/larsborn/sshtree/releases/tag/v0.3.2
 [0.3.1]: https://github.com/larsborn/sshtree/releases/tag/v0.3.1
 [0.3.0]: https://github.com/larsborn/sshtree/releases/tag/v0.3.0
 [0.2.6]: https://github.com/larsborn/sshtree/releases/tag/v0.2.6

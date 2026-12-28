@@ -487,6 +487,74 @@ def test_builders(tmp: Path):
         "transfer app name normalised",
     )
 
+    # which applications are offered depends on the operating system
+    saved = (sshtree.IS_WINDOWS, sshtree.IS_MAC, sshtree.shutil.which)
+    real_find_filezilla = sshtree.find_filezilla
+    try:
+        sshtree.IS_WINDOWS, sshtree.IS_MAC = True, False
+        check(
+            sshtree.transfer_apps() == ("winscp", "filezilla", "custom", "none"),
+            "Windows offers WinSCP and FileZilla",
+        )
+        check(sshtree.transfer_app_of({}) == "winscp", "Windows default is WinSCP")
+        check(
+            sshtree.transfer_app_of({"scp_app": "dolphin"}) == "winscp",
+            "a Linux file manager is not used on Windows",
+        )
+        sshtree.IS_WINDOWS, sshtree.IS_MAC = False, True
+        check(
+            sshtree.transfer_apps() == ("filezilla", "custom", "none"),
+            "macOS offers FileZilla only",
+        )
+        sshtree.IS_WINDOWS, sshtree.IS_MAC = False, False
+        apps = sshtree.transfer_apps()
+        check(
+            "winscp" not in apps
+            and apps[0] == "filezilla"
+            and all(fm in apps for fm in sshtree.FILE_MANAGERS),
+            f"Linux offers FileZilla and file managers, no WinSCP: {apps}",
+        )
+        fake_bin = {
+            "krusader": "/opt/bin/krusader",
+            "pcmanfm-qt": "/opt/bin/pcmanfm-qt",
+        }
+        sshtree.shutil.which = lambda name, *a, **k: fake_bin.get(name)
+        sshtree.find_filezilla = lambda configured: None
+        for value in ("winscp", "auto", "", "nonsense"):
+            check(
+                sshtree.transfer_app_of({"scp_app": value}) == "krusader",
+                f"scp_app {value!r} on Linux picks the first installed app",
+            )
+        check(
+            sshtree.transfer_app_of({"scp_app": "pcmanfm-qt"}) == "pcmanfm-qt",
+            "an explicit file manager is kept",
+        )
+        s = {"host": "h", "user": "u", "port": 2200, "scp_app": "winscp"}
+        check(
+            sshtree.build_file_transfer_command(s)
+            == ["/opt/bin/krusader", "--right", "sftp://u@h:2200/"],
+            "krusader command",
+        )
+        check(
+            sshtree.build_file_transfer_command({"host": "h", "scp_app": "pcmanfm-qt"})
+            == ["/opt/bin/pcmanfm-qt", "--new-window", "sftp://h:22/"],
+            "pcmanfm-qt command",
+        )
+        try:
+            sshtree.build_file_transfer_command({"host": "h", "scp_app": "dolphin"})
+        except FileNotFoundError:
+            print("ok   missing file manager reported")
+        else:
+            raise SystemExit("FAIL: missing file manager accepted")
+        fake_bin.clear()
+        check(
+            sshtree.transfer_app_of({}) == "filezilla",
+            "nothing installed: FileZilla (and its 'not found' message)",
+        )
+    finally:
+        sshtree.IS_WINDOWS, sshtree.IS_MAC, sshtree.shutil.which = saved
+        sshtree.find_filezilla = real_find_filezilla
+
     # config find + folder defaults
     cfg = sshtree.Config(tmp / "sessions.json")
     cfg.load()
