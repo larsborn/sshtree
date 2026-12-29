@@ -866,6 +866,34 @@ def test_gui(tmp: Path):
                 ]
                 from types import SimpleNamespace
 
+                # Ctrl+A in a multi-line box and in a classic entry (as in
+                # the folder name prompts) selects everything, Caps Lock or not
+                box = dlg.texts["tunnels"]
+                dlg.notebook.select(1)  # the Tunnels tab, so the box can take focus
+                dlg.update()
+                box.delete("1.0", "end")
+                box.insert("1.0", "L 8080 localhost:80\nD 1080")
+                box.focus_force()
+                dlg.update()
+                box.event_generate("<Control-a>")
+                dlg.update()
+                results["ctrla_text"] = (
+                    box.tag_ranges("sel")
+                    and box.get("sel.first", "sel.last")
+                    == box.get("1.0", "end-1c")
+                    != ""
+                )
+                plain = tk.Entry(dlg)
+                plain.insert(0, "classic entry")
+                plain.pack()
+                plain.focus_force()
+                dlg.update()
+                plain.event_generate("<Control-A>")
+                dlg.update()
+                results["ctrla_classic"] = (
+                    plain.selection_present()
+                    and plain.selection_get() == "classic entry"
+                )
                 event = SimpleNamespace(widget=dlg.texts["tunnels"])
                 results["enter_in_text_keeps_dialog"] = (
                     dlg._on_return(event) is None and dlg.winfo_exists()
@@ -1059,6 +1087,11 @@ def test_gui(tmp: Path):
         f"{ {k: v for k, v in results.items() if k.startswith(('bar', 'esc'))} }",
     )
     check(results["ctrla_selected"], "Ctrl+A selects the whole filter text")
+    check(
+        results["ctrla_text"] and results["ctrla_classic"],
+        f"Ctrl+A selects all in text boxes and classic entries: "
+        f"text={results['ctrla_text']} classic={results['ctrla_classic']}",
+    )
     check(
         results["activated"] is True and results["activation_event"] == "show",
         f"activation via socket: {results['activated']} / {results['activation_event']}",

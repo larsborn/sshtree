@@ -2332,9 +2332,14 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.bind("<Control-e>", lambda e: self.edit_session())
             self.bind("<Control-w>", lambda e: self.launch_transfer_selected())
             self.bind("<Control-f>", lambda e: self.show_filter())
-            # Tk's own Ctrl+A in an entry is "go to line start" (select all
-            # is Ctrl+/); make it select all in every entry field.
-            self.bind_class("TEntry", "<Control-a>", self.select_all_in_entry)
+            # Tk's own Ctrl+A is "go to line start" (select all is Ctrl+/);
+            # make it select all in every field that takes text: ttk and
+            # classic entries (the folder name prompts use the latter),
+            # comboboxes and the multi-line boxes. With Caps Lock on the
+            # key arrives as Control-A.
+            for cls in ("TEntry", "Entry", "TCombobox", "Text"):
+                for seq in ("<Control-a>", "<Control-A>"):
+                    self.bind_class(cls, seq, self.select_all_in_entry)
             self.filter_entry.bind("<Return>", lambda e: self.focus_first_session())
             self.filter_entry.bind("<Down>", lambda e: self.focus_first_session())
             self.bind("<Escape>", lambda e: self.on_escape())
