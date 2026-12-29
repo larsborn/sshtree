@@ -4,6 +4,8 @@
 * Sessions live in a JSON file (default: ~/.config/sshtree/sessions.json).
 * Launching a session opens the system terminal (Windows Terminal,
   Terminal.app, gnome-terminal, ...) with the right `ssh` command line.
+* A tunnels-only session connects in the background instead; the window
+  lists the running tunnels and watches them.
 * No passwords are ever stored - only key paths and ssh options.
 * A session can also be opened for file transfer: WinSCP on Windows,
   FileZilla or a file manager (Dolphin, Krusader, PCManFM-Qt) elsewhere.
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import queue
@@ -27,10 +30,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 APP_NAME = "SSH Tree"
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 FROZEN = bool(getattr(sys, "frozen", False))  # running from a PyInstaller build
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -713,7 +717,14 @@ def build_filezilla_command(s: dict) -> list[str]:
         raise ValueError(f"session {s.get('name', '?')!r} has no host")
     user = s.get("user")
     port = s.get("port") or 22
-    return [exe, f"sftp://{user + '@' if user else ''}{host}:{port}"]
+    # "interactive" makes FileZilla connect first (agent, its own key files)
+    # and ask only for what the server then wants; without it a password
+    # dialog comes up before anything else and blocks the window.
+    return [
+        exe,
+        "--logontype=interactive",
+        f"sftp://{user + '@' if user else ''}{host}:{port}",
+    ]
 
 
 def build_file_manager_command(s: dict, app: str) -> list[str]:
@@ -965,6 +976,287 @@ def launch_winscp(s: dict) -> list[str]:
 
 
 # --------------------------------------------------------------------------
+# Background tunnels
+#
+# A session with `no_shell` has nothing to show in a terminal, so the GUI
+# runs its ssh itself, without a window, and watches it.
+# --------------------------------------------------------------------------
+
+# Added unless the session sets them itself.  BatchMode: there is no terminal
+# to answer a prompt, so fail instead of waiting forever.  ExitOnForwardFailure:
+# a tunnel whose port could not be opened is not a tunnel.  ServerAlive*: ssh
+# notices a dead connection by itself and exits, which is what the health
+# check sees.
+TUNNEL_OPTIONS = {
+    "BatchMode": "yes",
+    "ExitOnForwardFailure": "yes",
+    "ServerAliveInterval": 15,
+    "ServerAliveCountMax": 3,
+}
+TUNNEL_CHECK_MS = 1000  # how often the GUI looks at its tunnels
+TUNNEL_SETTLE_SECONDS = 5.0  # no local port to try: alive this long means up
+# automatic reconnect: seconds to wait after the 1st, 2nd, ... failure in a
+# row; the last value repeats
+TUNNEL_RETRY_DELAYS = (2, 5, 10, 30, 60)
+
+
+def runs_in_background(s: dict) -> bool:
+    """A tunnels-only session that the GUI can run without a window.  PuTTY
+    always brings its own window, so this is for OpenSSH."""
+    return truthy(s.get("no_shell")) and ssh_app_of(s) == "openssh"
+
+
+def build_tunnel_command(s: dict) -> list[str]:
+    """The ssh command line for a tunnel that runs without a terminal."""
+    options = dict(s.get("options") or {})
+    have = {str(k).lower() for k in options}
+    for key, value in TUNNEL_OPTIONS.items():
+        if key.lower() not in have:
+            options[key] = value
+    return build_ssh_command({**s, "no_shell": True, "options": options})
+
+
+def split_listen(listen: str) -> tuple[str, int] | None:
+    """'8080', '0.0.0.0:8080' or '[::1]:8080' -> (address to connect to, port);
+    None when it is not a TCP port (a socket path)."""
+    bind, _, port = listen.rpartition(":")
+    if not port.isdigit():
+        return None
+    bind = bind.strip("[]")
+    if bind in ("", "*", "0.0.0.0", "localhost"):
+        bind = "127.0.0.1"
+    elif bind == "::":
+        bind = "::1"
+    return bind, int(port)
+
+
+def describe_tunnels(s: dict) -> tuple[list[str], list[tuple[str, int]]]:
+    """The forwards of a session as short texts ('L 8080 > db:5432') and the
+    ports ssh listens on at this end (local and dynamic forwards)."""
+    texts: list[str] = []
+    listeners: list[tuple[str, int]] = []
+    for spec in s.get("tunnels") or []:
+        flag, arg = parse_tunnel(spec)
+        kind = flag[1]
+        if kind == "D":
+            listen, target = arg, ""
+        elif "]" in arg.rsplit(":", 1)[0][-1:]:  # ...:[v6 target]:port
+            listen, _, target = arg.rpartition(":[")
+            target = "[" + target
+        else:
+            listen, host, port = arg.rsplit(":", 2)
+            target = f"{host}:{port}"
+        texts.append(f"{kind} {listen} > {target}" if target else f"{kind} {listen}")
+        if kind in "LD":
+            where = split_listen(listen)
+            if where:
+                listeners.append(where)
+    return texts, listeners
+
+
+def port_accepts(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class Tunnel:
+    """One ssh process kept in the background.  `state` is "connecting",
+    "up" or "down"; `detail` says why it is down."""
+
+    NOISE = ("Warning: Permanently added",)
+
+    def __init__(self, key, name: str, argv: list[str], forwards, listeners):
+        self.key = key
+        self.name = name
+        self.argv = argv
+        self.forwards = list(forwards)
+        self.listeners = list(listeners)
+        self.state = "connecting"
+        self.detail = ""
+        self.output: list[str] = []
+        self.stopping = False
+        self.reconnect = False  # start again when ssh ends by itself
+        self.attempts = 0  # failures in a row, for the waiting time
+        self.retry_at: float | None = None  # monotonic time of the next try
+        self.started = time.monotonic()
+        kwargs: dict = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "close_fds": True,
+        }
+        if IS_WINDOWS:
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            kwargs["start_new_session"] = True  # no terminal to ask on
+        self.proc = subprocess.Popen(argv, **kwargs)
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        """Keep the last lines ssh wrote; they explain a failure."""
+        try:
+            for raw in self.proc.stderr:
+                line = raw.decode("utf-8", "replace").strip()
+                if line and not line.startswith(self.NOISE):
+                    self.output.append(line)
+                    del self.output[:-20]
+        except (OSError, ValueError):
+            pass
+
+    @property
+    def summary(self) -> str:
+        return ", ".join(self.forwards)
+
+    @property
+    def retry_in(self) -> int | None:
+        """Seconds until the next automatic try, None when none is planned."""
+        if self.retry_at is None:
+            return None
+        return max(0, math.ceil(self.retry_at - time.monotonic()))
+
+    def check(self) -> bool:
+        """Look at the process and, until the tunnel is up, at its port.
+        Returns True when the state changed."""
+        before = (self.state, self.detail)
+        rc = self.proc.poll()
+        if rc is not None:
+            self._reader.join(timeout=1)
+            self.state = "down"
+            if self.stopping:
+                self.detail = "disconnected"
+            else:
+                reason = self.output[-1] if self.output else "ssh ended"
+                self.detail = f"{reason} (exit status {rc})"
+        elif self.state == "connecting":
+            # ssh opens its ports only once it is logged in.  One look at
+            # the first is enough (ExitOnForwardFailure covers the others),
+            # and later checks leave the ports alone: every connection to a
+            # local forward is passed on to its target.
+            if self.listeners:
+                if port_accepts(*self.listeners[0]):
+                    self.state = "up"
+            elif time.monotonic() - self.started >= TUNNEL_SETTLE_SECONDS:
+                self.state = "up"
+        return before != (self.state, self.detail)
+
+    def stop(self) -> None:
+        self.stopping = True
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+
+    def wait_stopped(self, timeout: float = 2.0) -> None:
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+
+class TunnelManager:
+    """The background tunnels of one window, by key (the session's path in
+    the tree).  A tunnel that went down stays listed, so that the reason
+    can be read, until it is started again or removed."""
+
+    def __init__(self):
+        self.tunnels: dict = {}
+
+    def get(self, key) -> Tunnel | None:
+        return self.tunnels.get(key)
+
+    def state(self, key) -> str | None:
+        tunnel = self.tunnels.get(key)
+        return tunnel.state if tunnel else None
+
+    def active(self) -> list[Tunnel]:
+        """Tunnels that are connected, connecting or about to try again."""
+        return [
+            t
+            for t in self.tunnels.values()
+            if t.state != "down" or t.retry_at is not None
+        ]
+
+    def start(self, key, name: str, s: dict, argv=None, reconnect=False) -> Tunnel:
+        """Start (or start again) the tunnel of session settings `s`."""
+        old = self.tunnels.get(key)
+        if old and old.state != "down":
+            return old
+        forwards, listeners = describe_tunnels(s)
+        argv = argv or build_tunnel_command(s)
+        for host, port in listeners:
+            # ssh would report this too, but only after logging in
+            if port_accepts(host, port):
+                raise ValueError(f"port {port} is already in use on this computer")
+        tunnel = Tunnel(key, name, argv, forwards, listeners)
+        tunnel.reconnect = reconnect
+        self.tunnels[key] = tunnel
+        return tunnel
+
+    def stop(self, key) -> None:
+        """Disconnect and forget the tunnel."""
+        tunnel = self.tunnels.pop(key, None)
+        if tunnel:
+            tunnel.stop()
+
+    def check(self) -> list[Tunnel]:
+        """Health check; returns the tunnels whose state changed.  A tunnel
+        with `reconnect` that went down is started again after a waiting
+        time that grows with every failure in a row."""
+        changed = []
+        now = time.monotonic()
+        for key, tunnel in list(self.tunnels.items()):
+            if tunnel.check():
+                changed.append(tunnel)
+                if tunnel.state == "up":
+                    tunnel.attempts = 0
+            if tunnel.state != "down":
+                continue
+            if not tunnel.reconnect:
+                if tunnel.retry_at is not None:  # switched off while waiting
+                    tunnel.retry_at = None
+                    changed.append(tunnel)
+            elif tunnel.retry_at is None:
+                delays = TUNNEL_RETRY_DELAYS
+                tunnel.retry_at = now + delays[min(tunnel.attempts, len(delays) - 1)]
+                changed.append(tunnel)
+            elif now >= tunnel.retry_at:
+                try:
+                    again = Tunnel(
+                        key,
+                        tunnel.name,
+                        tunnel.argv,
+                        tunnel.forwards,
+                        tunnel.listeners,
+                    )
+                except OSError as exc:
+                    tunnel.detail = f"cannot start ssh: {exc}"
+                    tunnel.attempts += 1
+                    tunnel.retry_at = None  # planned anew on the next check
+                    continue
+                again.reconnect = True
+                again.attempts = tunnel.attempts + 1
+                self.tunnels[key] = again
+                changed.append(again)
+        return list(dict.fromkeys(changed))
+
+    def stop_all(self) -> None:
+        tunnels = list(self.tunnels.values())
+        self.tunnels.clear()
+        for tunnel in tunnels:
+            tunnel.stop()
+        for tunnel in tunnels:
+            tunnel.wait_stopped()
+
+
+# --------------------------------------------------------------------------
 # GUI
 # --------------------------------------------------------------------------
 
@@ -1187,7 +1479,8 @@ def foreground_from_launcher(hwnd: int, seconds: float = 1.5) -> bool:
 
 def apply_settings(defaults: dict, values: dict) -> list[str]:
     """Write Settings dialog values into the defaults dict; empty means
-    'remove the key'.  Returns the keys that changed."""
+    'remove the key' (a checkbox gives True or empty).  Returns the keys
+    that changed."""
     changed = []
     for key, value in values.items():
         old = defaults.get(key)
@@ -1195,7 +1488,7 @@ def apply_settings(defaults: dict, values: dict) -> list[str]:
             if key in defaults:
                 del defaults[key]
                 changed.append(key)
-        elif str(old) != value:
+        elif old != value and str(old) != value:
             defaults[key] = value
             changed.append(key)
     return changed
@@ -1262,6 +1555,49 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
         "................",
         "................",
     ]
+    TUNNEL_PX = [
+        "................",
+        "..........a.....",
+        "..........aa....",
+        "...aaaaaaaaaaa..",
+        "...aaaaaaaaaaaa.",
+        "...aaaaaaaaaaa..",
+        "..........aa....",
+        "..........a.....",
+        ".....c..........",
+        "....cc..........",
+        "..ccccccccccc...",
+        ".cccccccccccc...",
+        "..ccccccccccc...",
+        "....cc..........",
+        ".....c..........",
+        "................",
+    ]
+    DOT_PX = [
+        "................",
+        "................",
+        "................",
+        "................",
+        "......cccc......",
+        ".....cccccc.....",
+        "....cccccccc....",
+        "....cccccccc....",
+        "....cccccccc....",
+        "....cccccccc....",
+        ".....cccccc.....",
+        "......cccc......",
+        "................",
+        "................",
+        "................",
+        "................",
+    ]
+    # tunnel state -> colour of the tree icon's two arrows and of the dot
+    TUNNEL_COLOURS = {
+        None: ("#3b5f8a", "#7fa3cc"),
+        "connecting": ("#f0a030", "#f0a030"),
+        "up": ("#2fb344", "#2fb344"),
+        "down": ("#d63939", "#d63939"),
+    }
     PALETTE = {
         "o": "#a07820",
         "y": "#f2c94c",
@@ -1308,7 +1644,9 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 "any program set to use it (browser, etc.) goes out via the SSH host.\n\n"
                 "Prefix the port with an address to bind elsewhere than localhost, "
                 "e.g. L 0.0.0.0:8080 web:80. Pick 'No shell' to keep the tunnel open "
-                "without a login shell; the window then only shows the connection."
+                "without a login shell: it then connects in the background, without "
+                "a window, and is listed with a green or red dot at the bottom of "
+                "the main window."
             ),
             "SSH": (
                 "Extra ssh behaviour. Jump host connects through a bastion first "
@@ -1342,6 +1680,12 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             ("identity_file", "Identity file", "file", "Session"),
             ("tunnels", "Tunnels, one per line", "text", "Tunnels"),
             ("no_shell", "No shell, tunnels only (-N)", "bool", "Tunnels"),
+            (
+                "tunnel_reconnect",
+                "Reconnect automatically\n(background tunnels)",
+                "bool",
+                "Tunnels",
+            ),
             ("ssh_app", "SSH application", "combo", "SSH", ["", *SSH_APPS]),
             ("jump_host", "Jump host (-J user@host)", "entry", "SSH"),
             ("command", "Remote command", "entry", "SSH"),
@@ -1640,7 +1984,11 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 "After launching a session the window can get out of the way: "
                 "'stay' leaves it where it is, 'minimize' puts it in the taskbar, "
                 "'hide' makes it vanish but keeps it running (your hotkey or "
-                "another launch brings it back instantly), 'quit' closes it."
+                "another launch brings it back instantly), 'quit' closes it.\n\n"
+                "Reconnect tunnels automatically: a background tunnel that goes "
+                "down is started again, after a pause that grows from 2 seconds "
+                "to a minute while it keeps failing. A session can set this "
+                "for itself, in its dialog or in the menu of the Tunnels panel."
             ),
         }
         FIELDS = [
@@ -1696,6 +2044,12 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 ["", "exit", "hide"],
             ),
             ("font", "Tree font (e.g. Segoe UI 9)", "entry", "General"),
+            (
+                "tunnel_reconnect",
+                "Reconnect tunnels automatically",
+                "check",
+                "General",
+            ),
         ]
         FIELDS = [f for f in FIELDS if IS_WINDOWS or not f[0].startswith("winscp")]
 
@@ -1729,6 +2083,13 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                     row=row, column=0, sticky="w", pady=2, padx=(0, 8)
                 )
                 value = defaults.get(key)
+                if kind == "check":
+                    var = tk.BooleanVar(value=truthy(value))
+                    self.vars[key] = var
+                    ttk.Checkbutton(body, variable=var).grid(
+                        row=row, column=1, sticky="w", pady=2
+                    )
+                    continue
                 if isinstance(value, list):
                     value = " ".join(str(v) for v in value)
                 var = tk.StringVar(value="" if value is None else str(value))
@@ -1775,7 +2136,14 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 var.set(path.replace("\\", "/"))
 
         def _ok(self):
-            self.result = {k: v.get().strip() for k, v in self.vars.items()}
+            self.result = {
+                k: (
+                    (True if v.get() else "")
+                    if isinstance(v, tk.BooleanVar)
+                    else v.get().strip()
+                )
+                for k, v in self.vars.items()
+            }
             self.destroy()
 
     def ask_choice(parent, title: str, text: str, choices: list[tuple[str, str]]):
@@ -1892,9 +2260,15 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 "folder": pixmap(FOLDER_PX, PALETTE),
                 "folder_open": pixmap(FOLDER_OPEN_PX, PALETTE),
                 "session": pixmap(SESSION_PX, PALETTE),
-                "tunnel": pixmap(SESSION_PX, {**PALETTE, "g": PALETTE["t"]}),
+                "tunnel_window": pixmap(SESSION_PX, {**PALETTE, "g": PALETTE["t"]}),
                 "session_big": pixmap(SESSION_PX, PALETTE, pad=0).zoom(3, 3),
             }
+            for state, (upper, lower) in TUNNEL_COLOURS.items():
+                self.icons[f"tunnel_{state}"] = pixmap(
+                    TUNNEL_PX, {"a": upper, "c": lower}
+                )
+                if state:
+                    self.icons[f"dot_{state}"] = pixmap(DOT_PX, {"c": upper})
             self.iconphoto(True, self.icons["session"])
 
             self.sort_var = tk.StringVar(value=self.ui.get("sort", "name"))
@@ -1960,6 +2334,21 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             )
             status.pack(fill="x", side="bottom")
 
+            # background tunnels: a short list above the status bar, shown
+            # only while there is something in it
+            self.tunnels = TunnelManager()
+            self.tunnel_rows: dict[str, tuple] = {}  # row in the panel -> key
+            self.tunnel_iids: dict[tuple, str] = {}  # key -> row in the tree
+            self.tunnel_panel = ttk.Frame(self)
+            ttk.Separator(self.tunnel_panel, orient="horizontal").pack(fill="x")
+            ttk.Label(self.tunnel_panel, text="Tunnels", padding=(6, 2, 6, 0)).pack(
+                anchor="w"
+            )
+            self.tunnel_list = ttk.Treeview(
+                self.tunnel_panel, show="tree", selectmode="browse", height=1
+            )
+            self.tunnel_list.pack(fill="x", padx=4, pady=(0, 2))
+
             self.nodes: dict[str, dict] = {}  # iid -> node
             self.parents: dict[str, list] = {}  # iid -> list containing node
             self.folder_iids: dict[str, tuple] = {}  # iid -> folder path tuple
@@ -1973,6 +2362,7 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.rebuild()
             self.protocol("WM_DELETE_WINDOW", self.on_close)
             self.after(500, self._poll_config)
+            self.after(TUNNEL_CHECK_MS, self._check_tunnels)
 
             self.events: queue.Queue = queue.Queue()
             self.instance: InstanceServer | None = None
@@ -2104,6 +2494,15 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 self.iconify()
 
         def quit_app(self):
+            active = self.tunnels.active()
+            if active and not messagebox.askyesno(
+                APP_NAME,
+                f"{len(active)} tunnel(s) are connected and will be closed.\n\n"
+                "Quit anyway?",
+                parent=self,
+            ):
+                return
+            self.tunnels.stop_all()
             self._save_state()
             if self.instance:
                 self.instance.close()
@@ -2115,6 +2514,8 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             action = self.after_launch
             if action == "stay":
                 return
+            if action == "quit" and self.tunnels.active():
+                action = "minimize"  # the tunnels live in this window
             if action == "quit":
                 self.quit_app()
                 return
@@ -2173,11 +2574,29 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             m = tk.Menu(self, tearoff=0)
             locked = bool(self.locked_var.get())
             if kind == "session":
-                m.add_command(
-                    label="Launch Session",
-                    command=self.launch_selected,
-                    accelerator="Enter",
-                )
+                iid = self.selected_iid()
+                if iid and self.is_background(iid):
+                    if self.tunnels.state(self.node_path(iid)) in ("up", "connecting"):
+                        m.add_command(
+                            label="Disconnect Tunnel",
+                            command=lambda: self.disconnect_tunnel(self.node_path(iid)),
+                        )
+                    else:
+                        m.add_command(
+                            label="Connect Tunnel",
+                            command=self.launch_selected,
+                            accelerator="Enter",
+                        )
+                    m.add_command(
+                        label="Launch In Terminal",
+                        command=self.launch_selected_in_terminal,
+                    )
+                else:
+                    m.add_command(
+                        label="Launch Session",
+                        command=self.launch_selected,
+                        accelerator="Enter",
+                    )
                 label = self.transfer_label()
                 if label:
                     m.add_command(
@@ -2351,6 +2770,14 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                     "<FocusIn>", lambda e, w=widget: setattr(self, "_last_focus", w)
                 )
             t.bind("<Delete>", lambda e: self.delete_node())
+            tl = self.tunnel_list
+            tl.bind("<<TreeviewSelect>>", self.on_tunnel_select)
+            tl.bind("<Double-1>", lambda e: self.show_tunnel_session())
+            tl.bind("<Return>", lambda e: self.show_tunnel_session())
+            tl.bind("<Delete>", lambda e: self.disconnect_tunnel())
+            tl.bind("<Button-2>" if IS_MAC else "<Button-3>", self.popup_tunnel_menu)
+            if IS_MAC:
+                tl.bind("<Control-Button-1>", self.popup_tunnel_menu)
             t.bind("<Control-c>", lambda e: self.copy_command())
             t.bind("<Home>", lambda e: self.select_edge(first=True))
             t.bind("<End>", lambda e: self.select_edge(first=False))
@@ -2380,11 +2807,7 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             else:
                 kind = "background"
                 x, y = self.tree.winfo_rootx() + 40, self.tree.winfo_rooty() + 20
-            menu = self.build_context_menu(kind)
-            try:
-                menu.tk_popup(x, y)
-            finally:
-                menu.grab_release()
+            self.post_context_menu(self.build_context_menu(kind), x, y)
             return "break"
 
         def show_filter(self, initial: str = ""):
@@ -2525,13 +2948,14 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
             self.nodes.clear()
             self.parents.clear()
             self.folder_iids.clear()
+            self.tunnel_iids.clear()
             needle = self.filter_var.get().strip().lower()
             self._last_filter = needle
-            self._insert(self.cfg.tree, "", (), needle, expanded)
+            self._insert(self.cfg.tree, "", (), needle, expanded, [])
             if selected_path:
                 self.select_path(selected_path)
 
-        def _insert(self, nodes, parent_iid, path, needle, expanded):
+        def _insert(self, nodes, parent_iid, path, needle, expanded, folders):
             for node in self._sorted(nodes):
                 name = str(node.get("name", "?"))
                 if is_folder(node):
@@ -2549,16 +2973,27 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                     self.nodes[iid] = node
                     self.parents[iid] = nodes
                     self.folder_iids[iid] = fpath
-                    self._insert(node["children"], iid, fpath, needle, expanded)
+                    self._insert(
+                        node["children"], iid, fpath, needle, expanded, folders + [node]
+                    )
                 else:
                     if needle and not self._matches(node, needle):
                         continue
-                    icon = self.icons[
-                        "tunnel" if truthy(node.get("no_shell")) else "session"
-                    ]
-                    iid = self.tree.insert(parent_iid, "end", text=name, image=icon)
+                    settings = effective_settings(self.cfg, node, folders)
+                    key = path + (name,)
+                    if runs_in_background(settings):
+                        icon = f"tunnel_{self.tunnels.state(key)}"
+                    elif truthy(settings.get("no_shell")):
+                        icon = "tunnel_window"  # PuTTY: tunnels, but in a window
+                    else:
+                        icon = "session"
+                    iid = self.tree.insert(
+                        parent_iid, "end", text=name, image=self.icons[icon]
+                    )
                     self.nodes[iid] = node
                     self.parents[iid] = nodes
+                    if icon.startswith("tunnel_") and icon != "tunnel_window":
+                        self.tunnel_iids[key] = iid
 
         def _update_folder_icon(self, is_open: bool):
             iid = self.tree.focus()
@@ -2668,8 +3103,14 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
 
         @staticmethod
         def select_all_in_entry(event):
-            event.widget.selection_range(0, "end")
-            event.widget.icursor("end")
+            widget = event.widget
+            if isinstance(widget, tk.Text):
+                widget.tag_add("sel", "1.0", "end-1c")
+                widget.mark_set("insert", "end-1c")
+                widget.see("insert")
+            else:
+                widget.selection_range(0, "end")
+                widget.icursor("end")
             return "break"
 
         def popup_menu(self, event):
@@ -2682,11 +3123,20 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
                 self.tree.selection_remove(*self.tree.selection())
                 kind = "background"
             menu = self.build_context_menu(kind)
-            try:
-                menu.tk_popup(event.x_root, event.y_root)
-            finally:
-                menu.grab_release()
+            self.post_context_menu(menu, event.x_root, event.y_root)
             return "break"
+
+        @staticmethod
+        def post_context_menu(menu, x: int, y: int):
+            """On Windows tk_popup returns when the menu has closed and the
+            grab is released as a precaution. On X11 it returns at once with
+            the menu open; releasing the grab there would take away what
+            closes the menu on a click elsewhere."""
+            try:
+                menu.tk_popup(x, y)
+            finally:
+                if IS_WINDOWS:
+                    menu.grab_release()
 
         def on_select(self, _event=None):
             iid = self.selected_iid()
@@ -2808,18 +3258,274 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
 
         def launch_selected(self):
             iid = self.selected_iid()
+            if not iid or iid in self.folder_iids:
+                return
+            if self.is_background(iid):
+                # no window was opened, so there is nothing to get out of
+                # the way of: after_launch does not apply
+                self.connect_tunnel(iid)
+            elif self.launch_iid(iid):
+                self.apply_after_launch()
+
+        def launch_selected_in_terminal(self):
+            """A tunnel session in a terminal after all, for what cannot be
+            done in the background: a password, a key passphrase, the
+            question about an unknown host key."""
+            iid = self.selected_iid()
             if iid and iid not in self.folder_iids and self.launch_iid(iid):
                 self.apply_after_launch()
+
+        # -- background tunnels --------------------------------------------
+
+        def is_background(self, iid) -> bool:
+            try:
+                return runs_in_background(self.settings_for(iid))
+            except Exception:  # noqa: BLE001
+                return False
+
+        def connect_tunnel(self, iid) -> bool:
+            """Start the tunnel of a session in the background; False when
+            nothing was started."""
+            key = self.node_path(iid)
+            running = self.tunnels.get(key)
+            if running and running.state != "down":
+                word = "connected" if running.state == "up" else "connecting"
+                self.set_status(f"Tunnel '{running.name}' is already {word}")
+                self.select_tunnel_row(key)
+                return False
+            try:
+                settings = self.settings_for(iid)
+                tunnel = self.tunnels.start(
+                    key,
+                    key[-1],
+                    settings,
+                    # a tunnel that is listed keeps what its checkbox says
+                    reconnect=(
+                        running.reconnect
+                        if running
+                        else truthy(settings.get("tunnel_reconnect"))
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror(
+                    APP_NAME, f"Could not start the tunnel:\n{exc}", parent=self
+                )
+                return False
+            self.refresh_tunnels()
+            self.select_tunnel_row(key)
+            self.set_status("Connecting: " + cmdline_string(tunnel.argv))
+            return True
+
+        def disconnect_tunnel(self, key=None):
+            """Close a tunnel (default: the one selected in the panel) and
+            take it off the list."""
+            key = key or self.selected_tunnel_key()
+            tunnel = self.tunnels.get(key) if key else None
+            if not tunnel:
+                return
+            self.tunnels.stop(key)
+            self.refresh_tunnels()
+            self.set_status(
+                f"Tunnel '{tunnel.name}' "
+                + ("removed" if tunnel.state == "down" else "disconnected")
+            )
+
+        def reconnect_tunnel(self):
+            key = self.selected_tunnel_key()
+            iid = self.tunnel_iids.get(key) if key else None
+            if iid:
+                self.connect_tunnel(iid)
+            elif key:
+                self.set_status(
+                    f"'{'/'.join(key)}' is not in the tree any more"
+                    if not self.filter_var.get()
+                    else "Clear the filter to reconnect this tunnel"
+                )
+
+        def _check_tunnels(self):
+            """The regular health check of the background tunnels."""
+            changed = self.tunnels.check()
+            for tunnel in changed:
+                if tunnel.state == "up":
+                    self.set_status(f"Tunnel '{tunnel.name}' is up: {tunnel.summary}")
+                elif tunnel.state == "down":
+                    hint = ""
+                    if any(
+                        clue in tunnel.detail
+                        for clue in ("Permission denied", "Host key verification")
+                    ):
+                        hint = " - 'Launch In Terminal' can answer what ssh asks"
+                    self.set_status(
+                        f"Tunnel '{tunnel.name}' is down: {tunnel.detail}{hint}"
+                    )
+            waiting = any(t.retry_at is not None for t in self.tunnels.tunnels.values())
+            if changed or waiting:  # the seconds to the next try count down
+                self.refresh_tunnels()
+            self.after(TUNNEL_CHECK_MS, self._check_tunnels)
+
+        def toggle_tunnel_reconnect(self):
+            """The checkbox in the panel's menu.  It switches the running
+            tunnel at once and is written to its session, so that it holds
+            next time too (not with the tree locked)."""
+            key = self.selected_tunnel_key()
+            tunnel = self.tunnels.get(key) if key else None
+            if not tunnel:
+                return
+            value = bool(self._reconnect_var.get())
+            tunnel.reconnect = value
+            if not value:
+                tunnel.retry_at = None
+            note = " for this connection"
+            iid = self.tunnel_iids.get(key)
+            if iid and not self.locked_var.get():
+                node = self.nodes[iid]
+                rest = {k: v for k, v in node.items() if k != "tunnel_reconnect"}
+                inherited = effective_settings(self.cfg, rest, self.ancestors_of(iid))
+                node.pop("tunnel_reconnect", None)
+                if value != truthy(inherited.get("tunnel_reconnect")):
+                    node["tunnel_reconnect"] = value
+                self.cfg.save()
+                note = ""
+            self.refresh_tunnels()
+            self.set_status(
+                f"Tunnel '{tunnel.name}': automatic reconnect "
+                + ("on" if value else "off")
+                + note
+            )
+
+        @staticmethod
+        def tunnel_text(tunnel) -> str:
+            if tunnel.state == "up":
+                what = tunnel.summary or "connected"
+            elif tunnel.state == "connecting":
+                what = "connecting..."
+            else:
+                what = tunnel.detail
+                if tunnel.retry_in is not None:
+                    what += f" - next try in {tunnel.retry_in} s"
+            return f"{tunnel.name}   {what}"
+
+        def refresh_tunnels(self):
+            """Bring the panel and the tree icons in line with the tunnels."""
+            selected = self.selected_tunnel_key()
+            tl = self.tunnel_list
+            tl.delete(*tl.get_children(""))
+            self.tunnel_rows.clear()
+            for key, tunnel in self.tunnels.tunnels.items():
+                row = tl.insert(
+                    "",
+                    "end",
+                    text=self.tunnel_text(tunnel),
+                    image=self.icons[f"dot_{tunnel.state}"],
+                )
+                self.tunnel_rows[row] = key
+            if self.tunnel_rows:
+                tl.configure(height=min(len(self.tunnel_rows), 6))
+                if not self.tunnel_panel.winfo_manager():
+                    self.tunnel_panel.pack(fill="x", side="bottom")
+                if selected:
+                    self.select_tunnel_row(selected)
+            elif self.tunnel_panel.winfo_manager():
+                self.tunnel_panel.pack_forget()
+                self.tree.focus_set()
+            for key, iid in self.tunnel_iids.items():
+                self.tree.item(
+                    iid, image=self.icons[f"tunnel_{self.tunnels.state(key)}"]
+                )
+
+        def selected_tunnel_key(self):
+            sel = self.tunnel_list.selection()
+            return self.tunnel_rows.get(sel[0]) if sel else None
+
+        def select_tunnel_row(self, key):
+            for row, row_key in self.tunnel_rows.items():
+                if row_key == key:
+                    self.tunnel_list.selection_set(row)
+                    self.tunnel_list.focus(row)
+                    self.tunnel_list.see(row)
+
+        def on_tunnel_select(self, _event=None):
+            tunnel = self.tunnels.get(self.selected_tunnel_key())
+            if tunnel:
+                self.set_status(
+                    f"{'/'.join(tunnel.key)} is {tunnel.state}: "
+                    + (tunnel.detail or tunnel.summary or cmdline_string(tunnel.argv))
+                )
+
+        def show_tunnel_session(self):
+            """Select the session of the tunnel picked in the panel."""
+            key = self.selected_tunnel_key()
+            if key and key in self.tunnel_iids:
+                self.select_path(key)
+                self.tree.focus_set()
+            return "break"
+
+        def copy_tunnel_command(self):
+            tunnel = self.tunnels.get(self.selected_tunnel_key())
+            if tunnel:
+                line = cmdline_string(tunnel.argv)
+                self.clipboard_clear()
+                self.clipboard_append(line)
+                self.set_status("Copied: " + line)
+
+        def build_tunnel_menu(self) -> tk.Menu:
+            m = tk.Menu(self, tearoff=0)
+            tunnel = self.tunnels.get(self.selected_tunnel_key())
+            if not tunnel:
+                return m
+            if tunnel.state == "down":
+                m.add_command(
+                    label="Reconnect Now" if tunnel.reconnect else "Reconnect",
+                    command=self.reconnect_tunnel,
+                )
+                m.add_command(
+                    label="Remove From List",
+                    command=self.disconnect_tunnel,
+                    accelerator="Del",
+                )
+            else:
+                m.add_command(
+                    label="Disconnect",
+                    command=self.disconnect_tunnel,
+                    accelerator="Del",
+                )
+            # the variable has to outlive this method, or the tick is lost
+            self._reconnect_var = tk.BooleanVar(value=tunnel.reconnect)
+            m.add_checkbutton(
+                label="Reconnect Automatically",
+                variable=self._reconnect_var,
+                command=self.toggle_tunnel_reconnect,
+            )
+            m.add_separator()
+            m.add_command(label="Show Session", command=self.show_tunnel_session)
+            m.add_command(label="Copy SSH Command", command=self.copy_tunnel_command)
+            return m
+
+        def popup_tunnel_menu(self, event):
+            row = self.tunnel_list.identify_row(event.y)
+            if not row:
+                return "break"
+            self.tunnel_list.selection_set(row)
+            self.tunnel_list.focus(row)
+            self.post_context_menu(self.build_tunnel_menu(), event.x_root, event.y_root)
+            return "break"
 
         def launch_folder(self, recursive: bool):
             iid = self.selected_iid()
             if not iid or iid not in self.folder_iids:
                 return
-            count = 0
+            count = tunnels = 0
             for child in self._descendants(iid, recursive):
-                if child not in self.folder_iids and self.launch_iid(child):
+                if child in self.folder_iids:
+                    continue
+                if self.is_background(child):
+                    tunnels += self.connect_tunnel(child)
+                elif self.launch_iid(child):
                     count += 1
-            self.set_status(f"Launched {count} session(s)")
+            self.set_status(
+                f"Launched {count} session(s)"
+                + (f", connecting {tunnels} tunnel(s)" if tunnels else "")
+            )
             if count:
                 self.apply_after_launch()
 
@@ -3166,7 +3872,10 @@ def run_gui(cfg: Config, on_ready=None, start_hidden: bool = False) -> None:
         app.after(150, app._retry_foreground)
     if on_ready:
         app.after(100, lambda: on_ready(app))
-    app.mainloop()
+    try:
+        app.mainloop()
+    finally:
+        app.tunnels.stop_all()  # whichever way the window went away
 
 
 def apply_putty_import(cfg: Config, tree: list, derived: dict, mode: str) -> int:

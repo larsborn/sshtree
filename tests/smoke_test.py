@@ -452,7 +452,8 @@ def test_builders(tmp: Path):
         "filezilla_path": str(fake_fz),
     }
     check(
-        sshtree.build_file_transfer_command(s) == [str(fake_fz), "sftp://u@h:2200"],
+        sshtree.build_file_transfer_command(s)
+        == [str(fake_fz), "--logontype=interactive", "sftp://u@h:2200"],
         "filezilla command",
     )
     s = {
@@ -577,6 +578,181 @@ def test_builders(tmp: Path):
     check(
         sshtree.activate_running_instance(tmp / "instance.json") is False,
         "no running instance -> False",
+    )
+
+
+def test_tunnels(tmp: Path):
+    """Background tunnels, with a small Python program standing in for ssh."""
+    import socket
+    import time
+
+    s = {
+        "name": "t",
+        "host": "bastion",
+        "no_shell": True,
+        "tunnels": ["L 8080 db:5432", "D 127.0.0.1:1080", "R 2222 localhost:22"],
+        "options": {"batchmode": "no"},
+    }
+    check(sshtree.runs_in_background(s), "no_shell session runs in the background")
+    check(
+        not sshtree.runs_in_background({**s, "ssh_app": "putty"})
+        and not sshtree.runs_in_background({**s, "no_shell": False}),
+        "PuTTY and shell sessions keep their window",
+    )
+    cmd = sshtree.build_tunnel_command({**s, "no_shell": "yes"})
+    check(
+        "-N" in cmd
+        and "batchmode=no" in cmd
+        and "BatchMode=yes" not in cmd
+        and "ExitOnForwardFailure=yes" in cmd
+        and "ServerAliveInterval=15" in cmd,
+        f"tunnel command adds its options, the session's own win: {cmd}",
+    )
+    texts, listeners = sshtree.describe_tunnels(s)
+    check(
+        texts == ["L 8080 > db:5432", "D 127.0.0.1:1080", "R 2222 > localhost:22"]
+        and listeners == [("127.0.0.1", 8080), ("127.0.0.1", 1080)],
+        f"forwards described: {texts} {listeners}",
+    )
+    check(
+        sshtree.describe_tunnels({"tunnels": ["L [::1]:8080 [fe80::1]:80"]})
+        == (["L [::1]:8080 > [fe80::1]:80"], [("::1", 8080)]),
+        "IPv6 forward described",
+    )
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    fake_ssh = [
+        sys.executable,
+        "-c",
+        "import socket, time\n"
+        f"s = socket.socket(); s.bind(('127.0.0.1', {port})); s.listen()\n"
+        "time.sleep(60)",
+    ]
+    session = {"host": "h", "no_shell": True, "tunnels": [f"L {port} db:5432"]}
+
+    def wait_for(tunnel, state, seconds=10.0):
+        end = time.monotonic() + seconds
+        while tunnel.state != state and time.monotonic() < end:
+            mgr.check()
+            time.sleep(0.05)
+        return tunnel.state == state
+
+    mgr = sshtree.TunnelManager()
+    try:
+        t = mgr.start(("a", "t"), "t", session, argv=fake_ssh)
+        check(t.state == "connecting" and mgr.active() == [t], "tunnel starts")
+        check(wait_for(t, "up"), f"tunnel is up once its port answers: {t.state}")
+        check(mgr.start(("a", "t"), "t", session, argv=fake_ssh) is t, "no twin")
+        t.proc.kill()
+        check(
+            wait_for(t, "down") and "exit status" in t.detail and not mgr.active(),
+            f"a tunnel whose ssh died is down and stays listed: {t.detail!r}",
+        )
+        failing = [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('Warning: Permanently added x\\n"
+            "u@h: Permission denied (publickey).\\n'); sys.exit(255)",
+        ]
+        t2 = mgr.start(("a", "t"), "t", session, argv=failing)
+        check(
+            t2 is not t
+            and wait_for(t2, "down")
+            and t2.detail == "u@h: Permission denied (publickey). (exit status 255)",
+            f"ssh's last words explain the failure: {t2.detail!r}",
+        )
+        t3 = mgr.start(("a", "t"), "t", session, argv=fake_ssh)
+        check(wait_for(t3, "up"), "a tunnel that is down can be started again")
+        try:
+            mgr.start(("b",), "b", session, argv=fake_ssh)
+            check(False, "a port in use is refused")
+        except ValueError as exc:
+            check("already in use" in str(exc), f"a port in use is refused: {exc}")
+        mgr.stop(("a", "t"))
+        t3.wait_stopped()
+        check(
+            mgr.get(("a", "t")) is None and t3.proc.poll() is not None,
+            "disconnect ends ssh and forgets the tunnel",
+        )
+        no_port = {"host": "h", "no_shell": True, "tunnels": ["R 2222 localhost:22"]}
+        saved, sshtree.TUNNEL_SETTLE_SECONDS = sshtree.TUNNEL_SETTLE_SECONDS, 0.2
+        try:
+            t4 = mgr.start(
+                ("r",),
+                "r",
+                no_port,
+                argv=fake_ssh[:2] + ["import time; time.sleep(60)"],
+            )
+            check(wait_for(t4, "up"), "remote-only tunnel counts as up after a while")
+        finally:
+            sshtree.TUNNEL_SETTLE_SECONDS = saved
+        # automatic reconnect: a tunnel that keeps failing is tried again
+        # after a growing pause; switching it off stops that
+        saved_delays, sshtree.TUNNEL_RETRY_DELAYS = sshtree.TUNNEL_RETRY_DELAYS, (
+            0.2,
+            30,
+        )
+        try:
+            t5 = mgr.start(("x",), "x", no_port, argv=failing, reconnect=True)
+            check(wait_for(t5, "down"), "failing tunnel goes down")
+            mgr.check()
+            check(
+                t5.retry_in is not None and t5 in mgr.active(),
+                f"a retry is planned and the tunnel still counts: {t5.retry_in}",
+            )
+            end = time.monotonic() + 10
+            while mgr.get(("x",)) is t5 and time.monotonic() < end:
+                mgr.check()
+                time.sleep(0.05)
+            t6 = mgr.get(("x",))
+            check(
+                t6 is not t5 and t6.reconnect and t6.attempts == 1,
+                f"tried again after the pause: attempts={t6.attempts}",
+            )
+            check(wait_for(t6, "down"), "second try fails too")
+            mgr.check()
+            check(
+                t6.retry_in is not None and t6.retry_in > 20,
+                f"the pause grows: {t6.retry_in}",
+            )
+            t6.reconnect = False
+            mgr.check()
+            check(
+                t6.retry_in is None and t6 not in mgr.active(),
+                "switching reconnect off cancels the retry",
+            )
+            sshtree.TUNNEL_RETRY_DELAYS = (0.2, 0.2)
+            t7 = mgr.start(("y",), "y", session, argv=fake_ssh, reconnect=True)
+            check(wait_for(t7, "up"), "tunnel with reconnect is up")
+            t7.proc.kill()
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                mgr.check()
+                now = mgr.get(("y",))
+                if now is not t7 and now.state == "up":
+                    break
+                time.sleep(0.05)
+            now = mgr.get(("y",))
+            mgr.check()
+            check(
+                now is not t7 and now.state == "up" and now.attempts == 0,
+                f"a tunnel that died comes back by itself: {now.state}",
+            )
+        finally:
+            sshtree.TUNNEL_RETRY_DELAYS = saved_delays
+    finally:
+        mgr.stop_all()
+    check(t4.proc.poll() is not None, "stop_all ends every ssh")
+    d = {"tunnel_reconnect": True, "user": "u"}
+    check(
+        sshtree.apply_settings(d, {"tunnel_reconnect": True, "user": "u"}) == []
+        and sshtree.apply_settings(d, {"tunnel_reconnect": ""}) == ["tunnel_reconnect"]
+        and sshtree.apply_settings(d, {"tunnel_reconnect": True})
+        == ["tunnel_reconnect"]
+        and d["tunnel_reconnect"] is True,
+        f"settings checkbox stores true or nothing: {d}",
     )
 
 
@@ -740,6 +916,129 @@ def test_gui(tmp: Path):
             names = [app.tree.item(i, "text") for i in app.tree.get_children("")]
             results["top"] = names
             app.set_all_open(True)
+
+            # background tunnels: a no_shell session connects without a
+            # window and shows up in the panel at the bottom
+            import socket
+            import time
+
+            def menu_labels(menu):
+                end = menu.index("end")
+                return [
+                    menu.entrycget(i, "label")
+                    for i in range(0 if end is None else end + 1)
+                    if menu.type(i) == "command"
+                ]
+
+            def icon_of(widget, iid):
+                image = widget.item(iid, "image")
+                image = image[0] if isinstance(image, (tuple, list)) else image
+                return next(k for k, v in app.icons.items() if str(v) == str(image))
+
+            def wait_state(tunnel, state):
+                end = time.monotonic() + 10
+                while tunnel.state != state and time.monotonic() < end:
+                    app.update()
+                    time.sleep(0.05)
+                app.update()
+                return tunnel.state
+
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            key = ("Home lab", "db tunnel")
+            app.select_path(key)
+            node = app.selected_node()
+            saved_tunnels, node["tunnels"] = node["tunnels"], [f"L {port} db:5432"]
+            real_build = sshtree.build_tunnel_command
+            sshtree.build_tunnel_command = lambda s: [
+                sys.executable,
+                "-c",
+                "import socket, time\n"
+                f"s = socket.socket(); s.bind(('127.0.0.1', {port})); s.listen()\n"
+                "time.sleep(60)",
+            ]
+            tun = {}
+            try:
+                row = app.selected_iid()
+                tun["idle_icon"] = icon_of(app.tree, row)
+                tun["panel_hidden"] = not app.tunnel_panel.winfo_manager()
+                tun["menu_idle"] = menu_labels(app.build_context_menu("session"))[:2]
+                app.after_launch = "hide"
+                app.launch_selected()
+                app.update()
+                app.after_launch = "stay"
+                tunnel = app.tunnels.get(key)
+                tun["window_stays"] = app.state()
+                tun["panel_shown"] = bool(app.tunnel_panel.winfo_manager())
+                rows = app.tunnel_list.get_children("")
+                tun["connecting"] = (
+                    app.tunnel_list.item(rows[0], "text"),
+                    icon_of(app.tunnel_list, rows[0]),
+                    icon_of(app.tree, row),
+                )
+                tun["up_state"] = wait_state(tunnel, "up")
+                rows = app.tunnel_list.get_children("")
+                tun["up"] = (
+                    app.tunnel_list.item(rows[0], "text"),
+                    icon_of(app.tunnel_list, rows[0]),
+                    icon_of(app.tree, row),
+                )
+                tun["menu_up"] = menu_labels(app.build_context_menu("session"))[:2]
+                app.launch_selected()  # a second Enter starts no twin
+                tun["no_twin"] = app.tunnels.get(key) is tunnel
+                app.rebuild()  # the icon survives a rebuild of the tree
+                tun["up_rebuilt"] = icon_of(app.tree, app.selected_iid())
+                tunnel.proc.kill()
+                tun["down_state"] = wait_state(tunnel, "down")
+                rows = app.tunnel_list.get_children("")
+                tun["down"] = (
+                    icon_of(app.tunnel_list, rows[0]),
+                    icon_of(app.tree, app.selected_iid()),
+                    "exit status" in app.tunnel_list.item(rows[0], "text"),
+                )
+                app.tunnel_list.selection_set(rows[0])
+                tun["menu_down"] = menu_labels(app.build_tunnel_menu())
+                # the checkbox in the panel's menu: switches the tunnel and
+                # is written to the session; unticking removes the key again
+                menu = app.build_tunnel_menu()
+                tun["check_label"] = [
+                    menu.entrycget(i, "label")
+                    for i in range(menu.index("end") + 1)
+                    if menu.type(i) == "checkbutton"
+                ]
+                app._reconnect_var.set(True)
+                app.toggle_tunnel_reconnect()
+                tun["check_on"] = (tunnel.reconnect, node.get("tunnel_reconnect"))
+                app.build_tunnel_menu()
+                tun["check_shown"] = app._reconnect_var.get()
+                app._reconnect_var.set(False)
+                app.toggle_tunnel_reconnect()
+                tun["check_off"] = (
+                    tunnel.reconnect,
+                    "tunnel_reconnect" in node,
+                    tunnel.retry_at,
+                )
+                app.reconnect_tunnel()
+                tunnel = app.tunnels.get(key)
+                tun["reconnected"] = wait_state(tunnel, "up")
+                app.select_tunnel_row(key)
+                tun["menu_panel_up"] = menu_labels(app.build_tunnel_menu())
+                app.disconnect_tunnel()
+                app.update()
+                tunnel.wait_stopped()
+                tun["gone"] = (
+                    app.tunnels.get(key) is None,
+                    tunnel.proc.poll() is not None,
+                    not app.tunnel_panel.winfo_manager(),
+                    icon_of(app.tree, app.selected_iid()),
+                )
+            finally:
+                sshtree.build_tunnel_command = real_build
+                node["tunnels"] = saved_tunnels
+                app.tunnels.stop_all()
+            results["tunnel"] = tun
+
             app.select_path(("Home lab", "Customers", "acme-prod"))
             app.on_select()
             results["status"] = app.status_var.get()
@@ -1122,6 +1421,52 @@ def test_gui(tmp: Path):
         f"{results['dup_selected']} focus={results['new_focus']} "
         f"enter_in_text_keeps_dialog={results['enter_in_text_keeps_dialog']}",
     )
+    tun = results["tunnel"]
+    check(
+        tun["idle_icon"] == "tunnel_None"
+        and tun["panel_hidden"]
+        and tun["menu_idle"] == ["Connect Tunnel", "Launch In Terminal"],
+        f"tunnel session: own icon, own menu, no panel yet: {tun['idle_icon']} "
+        f"{tun['menu_idle']} hidden={tun['panel_hidden']}",
+    )
+    check(
+        tun["panel_shown"]
+        and tun["window_stays"] == "normal"
+        and tun["connecting"]
+        == ("db tunnel   connecting...", "dot_connecting", "tunnel_connecting"),
+        f"tunnel connects in the background, window stays: {tun['connecting']} "
+        f"{tun['window_stays']}",
+    )
+    check(
+        tun["up_state"] == "up"
+        and tun["up"][1:] == ("dot_up", "tunnel_up")
+        and tun["up"][0].startswith("db tunnel   L ")
+        and tun["up_rebuilt"] == "tunnel_up"
+        and tun["menu_up"] == ["Disconnect Tunnel", "Launch In Terminal"]
+        and tun["no_twin"],
+        f"tunnel up: green dot, forwards listed: {tun['up']} {tun['menu_up']}",
+    )
+    check(
+        tun["down_state"] == "down"
+        and tun["down"] == ("dot_down", "tunnel_down", True)
+        and tun["menu_down"][:2] == ["Reconnect", "Remove From List"],
+        f"tunnel whose ssh died: red dot and the reason: {tun['down']} "
+        f"{tun['menu_down']}",
+    )
+    check(
+        tun["reconnected"] == "up"
+        and tun["menu_panel_up"][0] == "Disconnect"
+        and tun["gone"] == (True, True, True, "tunnel_None"),
+        f"reconnect, then disconnect clears the panel: {tun['gone']}",
+    )
+    check(
+        tun["check_label"] == ["Reconnect Automatically"]
+        and tun["check_on"] == (True, True)
+        and tun["check_shown"] is True
+        and tun["check_off"] == (False, False, None),
+        f"reconnect checkbox in the panel menu: {tun['check_label']} "
+        f"on={tun['check_on']} off={tun['check_off']}",
+    )
     m = results["menus"]
     check(
         all("<DISABLED>" not in v for v in m.values()),
@@ -1212,6 +1557,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         test_builders(tmp)
+        test_tunnels(tmp)
         test_importer(tmp)
         if os.environ.get("SSHTREE_SKIP_GUI"):
             print("info GUI test skipped (SSHTREE_SKIP_GUI set)")

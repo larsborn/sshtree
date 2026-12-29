@@ -4,6 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-30
+
+### Added
+
+- Background tunnels: a tunnels-only session (`no_shell`) no longer opens a
+  terminal. Launching it starts ssh in the background, and a Tunnels panel
+  at the bottom of the window lists every tunnel with a dot: amber while
+  connecting, green when up, red when ssh has ended, with ssh's last message
+  as the reason. The panel's menu disconnects, reconnects and shows the
+  session; the session's menu has Connect / Disconnect Tunnel and Launch In
+  Terminal (the old behaviour, for a password, a passphrase or a new host
+  key).
+- Tunnels-only sessions have their own icon in the tree, two arrows, which
+  take the colour of the tunnel's state.
+- Automatic reconnect for background tunnels (`tunnel_reconnect`): a tunnel
+  that goes down is started again after 2, 5, 10, 30 and then every 60
+  seconds. It is a checkbox in the menu of the Tunnels panel (saved with the
+  session), a field on the session's Tunnels tab, and a checkbox in
+  Settings, General for all tunnels.
+
+### Changed
+
+- Tunnels in the background run with `BatchMode=yes`,
+  `ExitOnForwardFailure=yes`, `ServerAliveInterval=15` and
+  `ServerAliveCountMax=3` unless the session sets these options itself.
+- `after_launch` does not apply to a tunnel started in the background, and
+  `quit` only minimizes the window while tunnels are connected. Exiting with
+  connected tunnels asks first.
+- The tree icon follows the effective `no_shell`, so one inherited from a
+  folder counts too.
+
+### Fixed
+
+- Linux: a click elsewhere closes the context menu again. The menu's grab
+  was released right after opening it, so it stayed open until an entry was
+  chosen.
+- "Open in FileZilla" no longer starts FileZilla behind a modal password
+  dialog: it is started with `--logontype=interactive`, so the agent and
+  FileZilla's key files are tried first.
+- Ctrl+A selects the whole text in every field, not only in the single-line
+  ones: also in the tunnel and ssh option boxes and in the folder name
+  prompts, and with Caps Lock on.
+
 ## [0.3.2] - 2026-12-28
 
 ### Added
@@ -140,6 +183,7 @@ First release.
   Windows registry.
 - Standalone Windows build (`SshTree.exe` plus `sshtree-cli.exe`).
 
+[0.4.0]: https://github.com/larsborn/sshtree/releases/tag/v0.4.0
 [0.3.2]: https://github.com/larsborn/sshtree/releases/tag/v0.3.2
 [0.3.1]: https://github.com/larsborn/sshtree/releases/tag/v0.3.1
 [0.3.0]: https://github.com/larsborn/sshtree/releases/tag/v0.3.0

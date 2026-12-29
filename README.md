@@ -23,7 +23,9 @@ configured in one JSON file, with no PuTTY and no stored passwords.
 * Opens sessions in Windows Terminal, the classic console, Terminal.app,
   iTerm, gnome-terminal, konsole and others, or any custom command template.
 * Port forwardings (`-L`, `-R`, `-D`), jump hosts (`-J`), remote commands,
-  arbitrary `-o` options, agent and X11 forwarding, "tunnels only" sessions.
+  arbitrary `-o` options, agent and X11 forwarding.
+* "Tunnels only" sessions connect in the background, without a window, and
+  are listed at the bottom of the main window with a green or red dot.
 * Open a session for file transfer: WinSCP on Windows, FileZilla or a file
   manager (Dolphin, Krusader, PCManFM-Qt) on Linux, FileZilla on macOS.
 * Works with any hotkey tool: a second launch brings the running window to the
@@ -61,7 +63,9 @@ On first start an example config is written to
   <img src="docs/screenshots/filter.png" alt="Filtering the tree" width="380">
 </p>
 
-The right-click menu depends on what you click. On a **session**: launch,
+The right-click menu depends on what you click. On a **session**: launch
+(for a tunnels-only session: connect or disconnect, see
+[Background tunnels](#background-tunnels)),
 open in the file transfer application, copy the ssh command, edit, duplicate, move,
 delete, new session here. On a **folder**: launch all sessions (optionally
 including subfolders), new session or subfolder here, rename, move, delete.
@@ -89,7 +93,7 @@ re-read automatically when it changes on disk.
 
 | Key | Action |
 | --- | --- |
-| Enter / double-click | Launch session |
+| Enter / double-click | Launch session (tunnels-only session: connect in the background) |
 | Ctrl+W | Open in the file transfer application |
 | Ctrl+N / Ctrl+E | New / edit session |
 | Ctrl+C | Copy ssh command |
@@ -170,7 +174,7 @@ example.
 | `command` | Remote command to run instead of a shell. |
 | `agent_forwarding` | `true` adds `-A`. |
 | `x11` | `true` adds `-X`. |
-| `no_shell` | `true` adds `-N` (tunnels only). Shown with an orange icon. |
+| `no_shell` | `true` adds `-N` (tunnels only). Shown with an arrows icon and connected in the background, see [Background tunnels](#background-tunnels). |
 | `verbose` | `true` adds `-v`. |
 | `title` | Terminal tab title; defaults to `name`. |
 | `hold_on_exit` | `error` (default), `always` or `never`. `error` keeps the terminal open only when ssh itself fails (exit code 255: connection, host key, authentication), never after a plain `exit` or Ctrl+C. |
@@ -187,6 +191,7 @@ example.
 | `winscp_key` | Key file for WinSCP (`.ppk`). See WinSCP below. |
 | `winscp_args` | Extra WinSCP command-line arguments. |
 | `after_launch` | What the window does after a session is launched: `stay` (default), `minimize`, `hide` (vanish but keep running) or `quit` (`defaults` only). |
+| `tunnel_reconnect` | `true`: a background tunnel that goes down is started again automatically, see [Background tunnels](#background-tunnels). |
 | `close_action` | `exit` (default) or `hide`: what the window close button does (`defaults` only). |
 | `font` | Tree font, e.g. `"Segoe UI 9"`; default is the system font at 8pt (`defaults` only). |
 
@@ -209,6 +214,64 @@ Each entry is a short string or an object:
 Types are `L`/`local`, `R`/`remote` and `D`/`dynamic`. `listen` may include a
 bind address. The compact ssh form `L 8080:localhost:80` also works. A session
 with `no_shell` keeps the tunnels open without a login shell.
+
+### Background tunnels
+
+A session with `no_shell` has nothing to show in a terminal. It has its own
+icon in the tree (two arrows), and launching it (Enter, double-click or
+*Connect Tunnel* in the menu) starts ssh in the background instead of opening
+a window. The window stays where it is; `after_launch` applies only to
+sessions that open a window.
+
+While there are tunnels, a **Tunnels** panel appears at the bottom of the
+window, one line per tunnel with a dot:
+
+| Dot | Meaning |
+| --- | --- |
+| amber | Connecting: ssh is running but has not opened its ports yet. |
+| green | Up: ssh is running and its first local port accepts connections. The line lists the forwards. |
+| red | Down: ssh has ended. The line shows the last thing ssh said, for example `Permission denied (publickey)`. |
+
+The arrows in the tree take the same colour. The tunnels are checked once a
+second. A tunnel is down as soon as its ssh process is gone; so that ssh
+notices a dead connection by itself, tunnels run with `ServerAliveInterval=15`
+and `ServerAliveCountMax=3` (ssh gives up after about 45 seconds without an
+answer from the server) unless the session sets these options. The forwarded
+ports are tried only once, while connecting: every connection to a local
+forward is passed on to its target, and a database should not get a visitor
+every second. A tunnel with only remote (`R`) forwards has no local port to
+try and counts as up after five seconds.
+
+Right-click a line in the panel to disconnect, to reconnect a tunnel that is
+down or take it off the list (Del does the same), to jump to its session in
+the tree or to copy its ssh command. A tunnel that went down stays listed
+until then.
+
+Tick **Reconnect Automatically** in that menu and a tunnel that goes down is
+started again by itself: after 2 seconds, then 5, 10, 30 and from then on
+every 60 seconds while it keeps failing; the line counts down to the next
+try. The tick is saved with the session as `tunnel_reconnect` (the session
+dialog has it on the Tunnels tab), unless the tree is locked: then it holds
+for this connection only. To have it for every tunnel, tick **Reconnect
+tunnels automatically** in Settings, General, which sets `tunnel_reconnect`
+in `defaults`. Disconnecting a tunnel yourself never reconnects it.
+
+Closing SshTree closes its
+tunnels and asks first; with `after_launch: quit` the window is minimized
+instead while tunnels are connected.
+
+In the background there is nobody to answer ssh, so tunnels run with
+`BatchMode=yes`: a password, a key passphrase or the question about an unknown
+host key make the tunnel fail instead of waiting. Use a key from the SSH
+agent, and for the first connection to a new host choose **Launch In
+Terminal** from the session's menu, which opens the tunnel in a terminal
+window as before (or set `StrictHostKeyChecking=accept-new` in `options`).
+Tunnels also run with `ExitOnForwardFailure=yes`, so a port that is already
+taken shows as a red tunnel and not as a green one that forwards nothing.
+
+This is for OpenSSH. With `ssh_app: putty` a tunnels-only session opens a
+PuTTY window, and `--launch` on the command line opens a terminal: only the
+main window keeps tunnels in the background.
 
 ### Terminals
 
@@ -272,6 +335,10 @@ program and never stored by SshTree.
 
 With `scp_app: filezilla` the entry reads *Open in FileZilla*, with a file
 manager *Open in Dolphin* and so on.
+
+FileZilla is started with `--logontype=interactive`: it connects with the
+keys of the SSH agent (or the key files added under Settings, SFTP in
+FileZilla) and asks for a password only when the server wants one.
 `scp_app: custom` runs `scp_command` with the placeholders filled in, and
 `none` removes the entry from the menu.
 
